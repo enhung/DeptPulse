@@ -1,0 +1,24 @@
+{
+  "name": "deptpulse",
+  "version": "1.0.0",
+  "description": "DeptPulse 部門健檢儀表板 — 1920x1080 department health dashboard (static, client-side only)",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.12" },
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run build:templates && vite build",
+    "build:templates": "node scripts/build-templates.mjs",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "vite": "^6.4.6",
+    "vitest": "^5.1.2"
+  }
+}
