@@ -1,0 +1,410 @@
+import * as XLSX from 'xlsx';
+import { SHEETS, todayISO } from './core/schema.js';
+import { parseFileBuffer, emptyDataset } from './core/parse.js';
+import { mergeDataset } from './core/merge.js';
+import { ragCounts, groupProjectsByPM, applyFilters, overdueMilestones, upcomingMilestones, memberLoads, healthScore, perPMOverview, milestoneClass, DEFAULTS } from './core/metrics.js';
+import { flaggedItemsCSV, issuesCSV } from './core/export.js';
+import { buildDemoData } from './core/demo.js';
+
+const LS_DATA = 'deptpulse:v1';
+const LS_SETTINGS = 'deptpulse:settings';
+
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}');
+    return {
+      overMax: s.overMax ?? 100, highMin: s.highMin ?? 80, underMax: s.underMax ?? 50,
+      horizonWeeks: s.horizonWeeks ?? 12, staleDays: s.staleDays ?? 14, today: s.today || '',
+      weights: s.weights ?? { ...DEFAULTS.weights },
+    };
+  } catch { return { overMax: 100, highMin: 80, underMax: 50, horizonWeeks: 12, staleDays: 14, today: '', weights: { ...DEFAULTS.weights } }; }
+}
+function saveSettings(s) { localStorage.setItem(LS_SETTINGS, JSON.stringify(s)); }
+let settings = loadSettings();
+function effToday() { return settings.today || todayISO(); }
+
+let dataset = emptyDataset();
+let meta = { updatedAt: null, files: [] };
+let filters = { pms: [], status: [], priority: [] };
+let lastIssues = [];
+let horizon = settings.horizonWeeks;
+
+function loadStored() {
+  try {
+    const raw = localStorage.getItem(LS_DATA);
+    if (!raw) return false;
+    const o = JSON.parse(raw);
+    if (o.version !== 1) { console.warn('unknown storage version'); return false; }
+    dataset = o.dataset; meta = { updatedAt: o.updatedAt, files: o.files || [] };
+    return dataset.projects.length > 0;
+  } catch { return false; }
+}
+function persist() {
+  localStorage.setItem(LS_DATA, JSON.stringify({ version: 1, dataset, updatedAt: meta.updatedAt, files: meta.files }));
+}
+
+function readMulti(select) { return [...select.selectedOptions].map((o) => o.value); }
+
+function currentFiltered() { return applyFilters(dataset, filters); }
+
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+
+function render() {
+  const f = currentFiltered();
+  const today = effToday();
+  const counts = ragCounts(f.projects);
+  const overdue = overdueMilestones(f.milestones, { today });
+  const loads = memberLoads(dataset, { ...settings, today });
+  const overloaded = loads.filter((l) => l.band === 'red').length;
+  const health = healthScore(f, { ...settings, today, horizonWeeks: horizon });
+  const kpis = document.getElementById('kpis');
+  kpis.innerHTML = '';
+  const kpi = (label, n, fn, extra) => {
+    const d = el('div', null, 'kpi' + (extra ? ' ' + extra : ''));
+    d.appendChild(el('div', String(n), 'n')); d.appendChild(el('div', label, 'l'));
+    if (fn) d.onclick = fn;
+    kpis.appendChild(d);
+  };
+  kpi('專案數', f.projects.length, null);
+  kpi('🔴 紅', counts.R, () => setStatusFilter(['R']));
+  kpi('🟡 黃', counts.Y, () => setStatusFilter(['Y']));
+  kpi('🟢 綠', counts.G, () => setStatusFilter(['G']));
+  kpi('逾期里程碑', overdue.length, null);
+  kpi('超載成員', overloaded, null);
+  const h = el('div', null, 'kpi health');
+  h.title = `專案 ${health.sub.project} / 里程碑 ${health.sub.milestone} / 負載 ${health.sub.workload} / 挑戰 ${health.sub.challenge}；${health.bandLabel}`;
+  h.appendChild(el('div', `${health.score}`, 'n')); h.appendChild(el('div', `部門健康分數 ${health.bandLabel}`, 'l'));
+  kpis.appendChild(h);
+
+  renderRAG(f); renderChallenges(f, today); renderLoad(loads); renderMilestones(f, today); renderPM(f, today);
+  document.getElementById('dataTime').textContent = meta.updatedAt ? `資料更新時間 ${meta.updatedAt}｜${meta.files.join(', ')}` : '無資料';
+  // PM filter options
+  const pms = [...new Set(dataset.projects.map((p) => p.PM))].sort();
+  const sel = document.getElementById('fPM');
+  const cur = new Set(filters.pms);
+  sel.innerHTML = '';
+  for (const pm of pms) { const o = document.createElement('option'); o.value = pm; o.textContent = pm; if (cur.has(pm)) o.selected = true; sel.appendChild(o); }
+}
+
+function setStatusFilter(s) {
+  filters.status = s;
+  document.getElementById('fStatus').querySelectorAll('option').forEach((o) => { o.selected = s.includes(o.value); });
+  saveHash(); render();
+}
+
+function openModal(title, node) {
+  const m = document.getElementById('modal');
+  const b = document.getElementById('modalBody');
+  b.innerHTML = ''; b.appendChild(el('h3', title)); b.appendChild(node);
+  m.hidden = false;
+}
+function showMore(title, items, renderItem) {
+  const d = el('div');
+  items.forEach((it) => d.appendChild(renderItem(it)));
+  openModal(`${title}（共 ${items.length}）`, d);
+}
+
+function renderRAG(f) {
+  const body = document.getElementById('ragBody'); body.innerHTML = '';
+  const groups = groupProjectsByPM(f.projects);
+  if (!groups.length) { body.appendChild(el('div', '尚無資料：請匯入檔案或載入範例資料。', 'empty')); return; }
+  const sym = { R: '●紅', Y: '▲黃', G: '✓綠' };
+  let shown = 0; const MAX = 30; const rest = [];
+  for (const g of groups) {
+    const gd = el('div', null, 'pmgroup');
+    gd.appendChild(el('h3', `${g.pm}（${g.projects.length}）`));
+    for (const p of g.projects) {
+      const row = el('div', null, 'proj');
+      const dot = el('span', sym[p.Status], `dot ${p.Status}`);
+      row.appendChild(dot);
+      const mid = el('div'); mid.style.flex = '1'; mid.style.minWidth = '0';
+      const t = el('div', `${p.ProjectName} [${p.ProjectID}]`); t.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      t.title = p.StatusReason || p.ProjectName;
+      mid.appendChild(t);
+      const bar = el('div', null, 'bar'); const fill = el('i'); fill.style.width = `${p.Progress ?? 0}%`; bar.appendChild(fill);
+      mid.appendChild(bar);
+      row.appendChild(mid);
+      const tag = el('span', `${p.Priority === 'High' ? '高' : p.Priority === 'Low' ? '低' : '中'} ${p.EndDate || ''}`);
+      tag.style.fontSize = '12px';
+      row.appendChild(tag);
+      if (p.LastUpdated) {
+        const age = Math.round((new Date(effToday()) - new Date(p.LastUpdated)) / 86400000);
+        if (age > settings.staleDays) row.appendChild(el('span', `未更新 ${age} 天`, 'stale'));
+      }
+      row.onclick = () => openDrawer(p);
+      if (shown < MAX) { gd.appendChild(row); shown++; } else rest.push(p);
+    }
+    body.appendChild(gd);
+  }
+  if (rest.length) {
+    const b = el('button', `+${rest.length} 更多`); b.onclick = () => showMore('專案燈號', rest, (p) => { const d = el('div', `${p.PM} ${p.ProjectName} ${p.Status}`); return d; });
+    body.appendChild(b);
+  }
+}
+
+function renderChallenges(f, today) {
+  const body = document.getElementById('chalBody'); body.innerHTML = '';
+  const w = { High: 0, Med: 1, Low: 2 };
+  const list = f.challenges.filter((c) => c.Status !== 'Closed').sort((a, b) => (w[a.Impact] - w[b.Impact]) || ((a.DueDate || '9999') < (b.DueDate || '9999') ? -1 : 1)).slice(0, 50);
+  if (!list.length) { body.appendChild(el('div', '無進行中的挑戰。')); return; }
+  const MAX = 8; let i = 0;
+  for (const c of list) {
+    if (i >= MAX) break; i++;
+    const d = el('div');
+    const chip = el('span', c.Impact === 'High' ? '高' : c.Impact === 'Low' ? '低' : '中', `chip ${c.Impact}`);
+    d.appendChild(chip); d.appendChild(document.createTextNode(` ${c.Challenge}（${c.ProjectID}）`));
+    if (c.Ask) { d.appendChild(document.createTextNode(' ')); d.appendChild(el('span', `需要協助：${c.Ask}`, 'ask')); }
+    const meta2 = el('div', `${c.Owner || ''} ${c.DueDate || ''}`); meta2.style.fontSize = '12px'; meta2.style.color = '#666';
+    d.appendChild(meta2);
+    body.appendChild(d);
+  }
+  if (list.length > MAX) { const b = el('button', `+${list.length - MAX} 更多`); b.onclick = () => showMore('重要挑戰', list.slice(MAX), (c) => el('div', `${c.Challenge}（${c.ProjectID}）${c.Ask ? ' 需要協助：' + c.Ask : ''}`)); body.appendChild(b); }
+}
+
+function renderMilestones(f, today) {
+  const body = document.getElementById('mileBody'); body.innerHTML = '';
+  const end = addDays(today, horizon * 7);
+  const overdue = f.milestones.filter((m) => milestoneClass(m, today) === 'overdue');
+  const up = f.milestones.filter((m) => m.Status !== 'Done' && m.DueDate && m.DueDate >= today && m.DueDate <= end);
+  const wrap = el('div', null, 'tl');
+  const lane = el('div', null, 'lane');
+  lane.appendChild(el('b', `逾期（${overdue.length}）`));
+  overdue.slice(0, 6).forEach((m) => { const d = el('div', `${m.Milestone} ${m.DueDate}`); d.style.color = 'var(--red)'; d.title = `${m.ProjectID}`; lane.appendChild(d); });
+  if (overdue.length > 6) { const b = el('button', `+${overdue.length - 6} 更多`); b.onclick = () => showMore('逾期里程碑', overdue, (m) => el('div', `${m.ProjectID} ${m.Milestone} ${m.DueDate} ${m.Status}`)); lane.appendChild(b); }
+  wrap.appendChild(lane);
+  const weeks = el('div', null, 'weeks');
+  weeks.style.minHeight = '120px';
+  weeks.appendChild(el('div', `${today} → ${end}（${horizon}週）`));
+  const colors = { 'On track': '#2e7d32', 'At risk': '#e6a100', Late: '#d32f2f', Done: '#999' };
+  up.forEach((m, idx) => {
+    const frac = fracOf(m.DueDate, today, end);
+    const dot = el('span', null, 'mmark');
+    dot.style.left = `calc(${Math.round(frac * 100)}% )`; dot.style.top = `${10 + (idx % 8) * 14}px`;
+    dot.style.background = colors[m.Status] || '#333';
+    dot.title = `${m.ProjectID} ${m.Milestone} ${m.DueDate} ${m.Status}`;
+    weeks.appendChild(dot);
+    const lab = el('div', `${m.Milestone}`, ); lab.style.cssText = `position:absolute;left:calc(${Math.round(frac * 100)}% + 12px);top:${10 + (idx % 8) * 14 - 4}px;font-size:12px;white-space:nowrap;`;
+    if (idx < 12) weeks.appendChild(lab);
+  });
+  wrap.appendChild(weeks);
+  body.appendChild(wrap);
+}
+function fracOf(d, a, b) {
+  const t = (s) => new Date(s + 'T00:00:00').getTime();
+  if (t(b) === t(a)) return 0;
+  return Math.min(1, Math.max(0, (t(d) - t(a)) / (t(b) - t(a))));
+}
+function addDays(iso, n) { const d = new Date(iso + 'T00:00:00'); d.setDate(d.getDate() + n); const p = (x) => String(x).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; }
+
+function renderLoad(loads) {
+  const body = document.getElementById('loadBody'); body.innerHTML = '';
+  const MAX = 10;
+  loads.slice(0, MAX).forEach((l) => {
+    const d = el('div', null, 'member');
+    d.appendChild(el('span', `${l.member} ${l.utilization}%`, ));
+    const track = el('div', null, 'track');
+    const fill = el('span', null, `fill ${l.band}`);
+    fill.style.width = `${Math.min(100, l.utilization)}%`;
+    track.appendChild(fill);
+    d.appendChild(track);
+    d.title = l.parts.map((p) => `${p.project}(${p.pm}): ${p.allocation}%`).join('\n');
+    const line = el('div', null, 'ref100');
+    d.appendChild(el('span', l.label));
+    body.appendChild(d);
+  });
+  if (loads.length > MAX) { const b = el('button', `+${loads.length - MAX} 更多`); b.onclick = () => showMore('團隊負載', loads.slice(MAX), (l) => el('div', `${l.member} ${l.utilization}% ${l.label}`)); body.appendChild(b); }
+  const legend = el('div', `門檻：超載 >${settings.overMax}% / 滿載 ${settings.highMin}–${settings.overMax}% / 低度使用 <${settings.underMax}%（100% 參考線）`);
+  legend.style.fontSize = '12px'; legend.style.color = '#666';
+  body.appendChild(legend);
+}
+
+function renderPM(f, today) {
+  const body = document.getElementById('pmBody'); body.innerHTML = '';
+  // PM overview computed on full dataset but filtered PMs? Use dataset grouped, highlight filtered.
+  const rows = perPMOverview(dataset, { ...settings, today, horizonWeeks: horizon });
+  for (const r of rows) {
+    const d = el('div', null, 'proj');
+    d.appendChild(el('b', `${r.pm} `));
+    d.appendChild(el('span', `#${r.total} R${r.counts.R}/Y${r.counts.Y}/G${r.counts.G} 逾期${r.overdue} 高挑戰${r.highChallenges} 均負載${r.avgLoad}% 分數${r.health.score}`));
+    d.onclick = () => { filters.pms = [r.pm]; saveHash(); render(); };
+    body.appendChild(d);
+  }
+}
+
+function openDrawer(p) {
+  const dr = document.getElementById('drawer');
+  const b = document.getElementById('drawerBody');
+  b.innerHTML = '';
+  b.appendChild(el('h3', `${p.ProjectName} [${p.ProjectID}]`));
+  const rows = [
+    ['PM', p.PM], ['燈號', p.Status], ['燈號原因', p.StatusReason || '—'],
+    ['進度%', p.Progress ?? '—'], ['開始', p.StartDate || '—'], ['結束', p.EndDate || '—'],
+    ['優先級', p.Priority], ['更新', p.LastUpdated || '—'],
+  ];
+  const t = document.createElement('table');
+  for (const [k, v] of rows) { const tr = document.createElement('tr'); const a = document.createElement('td'); a.textContent = k; const c = document.createElement('td'); c.textContent = String(v); tr.appendChild(a); tr.appendChild(c); t.appendChild(tr); }
+  b.appendChild(t);
+  b.appendChild(el('h4', '挑戰'));
+  dataset.challenges.filter((c) => c.ProjectID === p.ProjectID).forEach((c) => b.appendChild(el('div', `${c.Impact} ${c.Challenge} ${c.Ask ? '｜需要協助：' + c.Ask : ''} [${c.Status}]`)));
+  b.appendChild(el('h4', '里程碑'));
+  dataset.milestones.filter((m) => m.ProjectID === p.ProjectID).forEach((m) => b.appendChild(el('div', `${m.Milestone} ${m.DueDate} ${m.Status}`)));
+  b.appendChild(el('h4', '團隊'));
+  const loads = memberLoads(dataset, { ...settings, today: effToday() });
+  dataset.allocation.filter((a) => a.ProjectID === p.ProjectID).forEach((a) => {
+    const tot = loads.find((l) => l.member.trim().toLowerCase() === a.Member.trim().toLowerCase());
+    b.appendChild(el('div', `${a.Member} ${a.Allocation}%（共 ${tot ? tot.utilization + '%' : '?'}）`));
+  });
+  dr.hidden = false;
+}
+
+function saveHash() {
+  const h = new URLSearchParams();
+  if (filters.pms.length) h.set('pm', filters.pms.join(','));
+  if (filters.status.length) h.set('status', filters.status.join(','));
+  if (filters.priority.length) h.set('priority', filters.priority.join(','));
+  location.hash = h.toString();
+}
+function loadHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('pm')) filters.pms = h.get('pm').split(',');
+  if (h.get('status')) filters.status = h.get('status').split(',');
+  if (h.get('priority')) filters.priority = h.get('priority').split(',');
+}
+
+// ---- import ----
+async function handleFiles(files) {
+  const replaceAll = document.getElementById('chkReplace').checked;
+  let merged = replaceAll ? emptyDataset() : dataset;
+  const allIssues = [];
+  const names = [];
+  for (const f of files) {
+    names.push(f.name);
+    const buf = new Uint8Array(await f.arrayBuffer());
+    const { dataset: one, issues } = parseFileBuffer(buf, f.name, { today: effToday(), staleDays: settings.staleDays });
+    allIssues.push(...issues);
+    const { dataset: next, warnings } = mergeDataset(merged, one, { replaceAll: false });
+    // re-check unknown ProjectID for single-CSV non-project imports after merge
+    merged = next;
+    allIssues.push(...warnings);
+  }
+  dataset = merged;
+  meta = { updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '), files: [...new Set([...meta.files, ...names])] };
+  if (replaceAll) meta.files = names;
+  lastIssues = allIssues;
+  persist();
+  renderReport(allIssues);
+  render();
+}
+
+function renderReport(issues) {
+  const sec = document.getElementById('report');
+  const body = document.getElementById('reportBody');
+  body.innerHTML = '';
+  const errs = issues.filter((i) => i.severity === 'error').length;
+  const warns = issues.filter((i) => i.severity === 'warning').length;
+  sec.hidden = issues.length === 0;
+  const sum = el('div', `共 ${issues.length} 項：錯誤 ${errs}（該列略過）、警告 ${warns}（保留該列）。有效專案 ${dataset.projects.length} 筆。`);
+  body.appendChild(sum);
+  const t = document.createElement('table');
+  const tr = document.createElement('tr');
+  ['檔案', '工作表', '列', '欄', '等級', '訊息'].forEach((h) => { const th = document.createElement('th'); th.textContent = h; tr.appendChild(th); });
+  t.appendChild(tr);
+  issues.slice(0, 200).forEach((i) => {
+    const r = document.createElement('tr');
+    [i.file, i.sheet, i.row, i.column, i.severity, i.message].forEach((v) => { const td = document.createElement('td'); td.textContent = String(v); r.appendChild(td); });
+    t.appendChild(r);
+  });
+  body.appendChild(t);
+}
+
+function download(url, name) { const a = document.createElement('a'); a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000); }
+
+async function init() {
+  loadHash();
+  const has = loadStored();
+  document.getElementById('btnImport').onclick = () => document.getElementById('fileInput').click();
+  document.getElementById('fileInput').onchange = (e) => handleFiles([...e.target.files]);
+  document.addEventListener('dragover', (e) => e.preventDefault());
+  document.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer.files.length) handleFiles([...e.dataTransfer.files]); });
+  document.getElementById('btnDemo').onclick = () => {
+    dataset = buildDemoData(effToday());
+    meta = { updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '), files: ['範例資料'] };
+    lastIssues = [];
+    document.getElementById('report').hidden = true;
+    persist(); render();
+  };
+  document.getElementById('btnClear').onclick = () => { if (confirm('確定清除本機資料？')) { dataset = emptyDataset(); meta = { updatedAt: null, files: [] }; localStorage.removeItem(LS_DATA); render(); } };
+  document.getElementById('btnTplXlsx').onclick = () => { download('templates/DeptPulse_template.xlsx', 'DeptPulse_template.xlsx'); };
+  document.getElementById('btnTplCsv').onclick = () => { download('templates/DeptPulse_csv_template.zip', 'DeptPulse_csv_template.zip'); };
+  document.getElementById('btnExportCsv').onclick = () => {
+    const csv = flaggedItemsCSV(applyFilters(dataset, filters), { ...settings, today: effToday(), horizonWeeks: horizon });
+    download(URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })), 'deptpulse_flagged.csv');
+  };
+  document.getElementById('btnReportCsv').onclick = () => {
+    download(URL.createObjectURL(new Blob([issuesCSV(lastIssues)], { type: 'text/csv;charset=utf-8' })), 'deptpulse_import_report.csv');
+  };
+  document.getElementById('btnPrint').onclick = () => window.print();
+  document.getElementById('btnKiosk').onclick = () => {
+    document.body.classList.toggle('kiosk');
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+    else document.exitFullscreen?.();
+  };
+  document.getElementById('btnSettings').onclick = () => {
+    document.getElementById('sOver').value = settings.overMax;
+    document.getElementById('sHigh').value = settings.highMin;
+    document.getElementById('sUnder').value = settings.underMax;
+    document.getElementById('sHorizon').value = String(settings.horizonWeeks);
+    document.getElementById('sStale').value = settings.staleDays;
+    document.getElementById('sToday').value = settings.today || '';
+    document.getElementById('sWP').value = settings.weights.wP;
+    document.getElementById('sWM').value = settings.weights.wM;
+    document.getElementById('sWW').value = settings.weights.wW;
+    document.getElementById('sWC').value = settings.weights.wC;
+    document.getElementById('settingsDlg').showModal();
+  };
+  document.getElementById('sSave').onclick = () => {
+    settings = {
+      overMax: Number(document.getElementById('sOver').value) || 100,
+      highMin: Number(document.getElementById('sHigh').value) || 80,
+      underMax: Number(document.getElementById('sUnder').value) || 50,
+      horizonWeeks: Number(document.getElementById('sHorizon').value) || 12,
+      staleDays: Number(document.getElementById('sStale').value) || 14,
+      today: document.getElementById('sToday').value || '',
+      weights: {
+        wP: Number(document.getElementById('sWP').value) || 0.4,
+        wM: Number(document.getElementById('sWM').value) || 0.2,
+        wW: Number(document.getElementById('sWW').value) || 0.2,
+        wC: Number(document.getElementById('sWC').value) || 0.2,
+      },
+    };
+    horizon = settings.horizonWeeks;
+    saveSettings(settings); persist(); document.getElementById('settingsDlg').close(); render();
+  };
+  document.getElementById('sReset').onclick = () => { settings = { overMax: 100, highMin: 80, underMax: 50, horizonWeeks: 12, staleDays: 14, today: '', weights: { ...DEFAULTS.weights } }; horizon = 12; saveSettings(settings); document.getElementById('settingsDlg').close(); render(); };
+  document.getElementById('sClose').onclick = () => document.getElementById('settingsDlg').close();
+  document.getElementById('drawerClose').onclick = () => { document.getElementById('drawer').hidden = true; };
+  document.getElementById('modalClose').onclick = () => { document.getElementById('modal').hidden = true; };
+  document.getElementById('fPM').onchange = (e) => { filters.pms = readMulti(e.target); saveHash(); render(); };
+  document.getElementById('fStatus').onchange = (e) => { filters.status = readMulti(e.target); saveHash(); render(); };
+  document.getElementById('fPri').onchange = (e) => { filters.priority = readMulti(e.target); saveHash(); render(); };
+  document.getElementById('btnClearFilter').onclick = () => { filters = { pms: [], status: [], priority: [] }; saveHash(); render(); };
+  document.getElementById('h8').onclick = () => { horizon = 8; render(); };
+  document.getElementById('h12').onclick = () => { horizon = 12; render(); };
+  // sync filter selects from hash
+  const setSel = (id, vals) => document.getElementById(id).querySelectorAll('option').forEach((o) => { o.selected = vals.includes(o.value); });
+  setSel('fStatus', filters.status); setSel('fPri', filters.priority);
+  if (!has) {
+    // empty state overlay text rendered by panels
+  }
+  render();
+  // kiosk auto-rotate
+  let kioskIdx = 0;
+  setInterval(() => {
+    if (!document.body.classList.contains('kiosk')) return;
+    const panels = ['pRag', 'pChal', 'pMile', 'pLoad', 'pPM'];
+    document.getElementById('grid').style.gridTemplateColumns = '1fr';
+    kioskIdx = (kioskIdx + 1) % (panels.length + 1);
+  }, 20000);
+}
+
+init();

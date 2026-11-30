@@ -1,0 +1,127 @@
+// Merge datasets by PM. Pure functions.
+import { todayISO } from './schema.js';
+
+export function emptyDataset() {
+  return { projects: [], challenges: [], milestones: [], allocation: [] };
+}
+
+function pmOfProject(dataset, projectId) {
+  const p = dataset.projects.find((x) => x.ProjectID === projectId);
+  return p ? p.PM : null;
+}
+
+function projectMap(dataset) {
+  const m = new Map();
+  for (const p of dataset.projects) m.set(p.ProjectID, p);
+  return m;
+}
+
+function normMember(s) {
+  return String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function mergeDataset(base, incoming, opts = {}) {
+  const replaceAll = !!opts.replaceAll;
+  const warnings = [];
+  if (replaceAll) {
+    const ds = {
+      projects: [...incoming.projects],
+      challenges: [...incoming.challenges],
+      milestones: [...incoming.milestones],
+      allocation: [...incoming.allocation],
+    };
+    return { dataset: resolveConflicts(ds, warnings), warnings };
+  }
+  const pms = new Set(incoming.projects.map((p) => p.PM));
+  // If incoming has no projects but has other rows, fall back: keep base + append (used for single CSV imports).
+  if (pms.size === 0) {
+    const ds = {
+      projects: [...base.projects],
+      challenges: [...base.challenges, ...incoming.challenges],
+      milestones: [...base.milestones, ...incoming.milestones],
+      allocation: [...base.allocation, ...incoming.allocation],
+    };
+    return { dataset: resolveConflicts(ds, warnings, base), warnings };
+  }
+  const keepProjects = base.projects.filter((p) => !pms.has(p.PM));
+  const keepIds = new Set(keepProjects.map((p) => p.ProjectID));
+  // Keep challenges/milestones/allocations whose project's PM is NOT being replaced.
+  const basePmap = projectMap(base);
+  const keepIf = (row) => {
+    const bp = basePmap.get(row.ProjectID);
+    if (!bp) return true; // orphan: keep, flagged later
+    return !pms.has(bp.PM);
+  };
+  const ds = {
+    projects: [...keepProjects, ...incoming.projects],
+    challenges: [...base.challenges.filter(keepIf), ...incoming.challenges],
+    milestones: [...base.milestones.filter(keepIf), ...incoming.milestones],
+    allocation: [...base.allocation.filter(keepIf), ...incoming.allocation],
+  };
+  return { dataset: resolveConflicts(ds, warnings, base), warnings };
+}
+
+function lastUpdatedOf(p) {
+  return p.LastUpdated || '';
+}
+
+// Same ProjectID with different PMs -> keep later LastUpdated, warn.
+function resolveConflicts(ds, warnings, base = null) {
+  const byId = new Map();
+  for (const p of ds.projects) {
+    if (!byId.has(p.ProjectID)) byId.set(p.ProjectID, p);
+    else {
+      const prev = byId.get(p.ProjectID);
+      if (prev.PM !== p.PM) {
+        const a = lastUpdatedOf(prev);
+        const b = lastUpdatedOf(p);
+        const winner = b >= a ? p : prev;
+        const loser = winner === p ? prev : p;
+        warnings.push({
+          file: '合併', sheet: 'Projects', row: 0, column: 'ProjectID', severity: 'warning',
+          message: `專案 ${p.ProjectID} 在 ${prev.PM} 與 ${p.PM} 的檔案中重複，保留更新較新的（${winner.PM}, ${winner.LastUpdated || '無更新日期'}；捨棄 ${loser.PM}）`,
+        });
+        byId.set(p.ProjectID, winner);
+      } else {
+        byId.set(p.ProjectID, p); // same PM duplicate: later import wins
+      }
+    }
+  }
+  ds.projects = [...byId.values()];
+  // Member name case/space variants + inconsistent Capacity warnings
+  const memberForms = new Map(); // norm -> Set(forms)
+  const capacities = new Map(); // norm -> Set(capacity)
+  for (const a of ds.allocation) {
+    const n = normMember(a.Member);
+    if (!memberForms.has(n)) memberForms.set(n, new Set());
+    memberForms.get(n).add(a.Member.trim());
+    if (a.Capacity != null) {
+      if (!capacities.has(n)) capacities.set(n, new Set());
+      capacities.get(n).add(a.Capacity);
+    }
+  }
+  for (const [n, forms] of memberForms) {
+    if (forms.size > 1) {
+      warnings.push({
+        file: '合併', sheet: 'Allocation', row: 0, column: 'Member', severity: 'warning',
+        message: `成員名稱僅大小寫/空白不同：${[...forms].join(' / ')}（已視為同一人：${n}）`,
+      });
+    }
+  }
+  for (const [n, caps] of capacities) {
+    if (caps.size > 1) {
+      const vals = [...caps].sort((x, y) => x - y);
+      warnings.push({
+        file: '合併', sheet: 'Allocation', row: 0, column: 'Capacity', severity: 'warning',
+        message: `成員 ${n} 的可用% 不一致（${vals.join(', ')}），採用最小值 ${vals[0]}`,
+      });
+    }
+  }
+  void base;
+  void todayISO;
+  return ds;
+}
+
+export function memberKey(name) {
+  return normMember(name);
+}

@@ -1,0 +1,253 @@
+// Parsing + validation. Pure functions (no DOM). Uses SheetJS (xlsx) for workbook reading.
+import * as XLSX from 'xlsx';
+import {
+  SHEETS, SHEET_NAMES, mapHeaders, detectSheetType,
+  normalizeRAG, normalizePriority, normalizeImpact,
+  normalizeMilestoneStatus, normalizeOpenClosed,
+  parsePercentCell, parseDateCell, todayISO, daysBetween,
+} from './schema.js';
+
+export function emptyDataset() {
+  return { projects: [], challenges: [], milestones: [], allocation: [] };
+}
+
+// Validate one mapped row object. Returns {row, issues[]} — row is normalized or null if error-skipped.
+function validateRow(sheet, obj, rowNum, ctx) {
+  const issues = [];
+  const err = (column, message) => issues.push({ sheet, row: rowNum, column, severity: 'error', message });
+  const warn = (column, message) => issues.push({ sheet, row: rowNum, column, severity: 'warning', message });
+  const t = (v) => (v == null ? '' : String(v).trim());
+
+  if (sheet === 'Projects') {
+    const ProjectID = t(obj.ProjectID);
+    const ProjectName = t(obj.ProjectName);
+    const PM = t(obj.PM);
+    if (!ProjectID) err('ProjectID', '缺少專案編號（ProjectID）');
+    if (!ProjectName) err('ProjectName', '缺少專案名稱（ProjectName）');
+    if (!PM) err('PM', '缺少 PM');
+    const Status = normalizeRAG(obj.Status);
+    if (!Status) err('Status', `燈號無效：${obj.Status ?? ''}（請填 G/Y/R 或 綠/黃/紅）`);
+    let Progress = obj.Progress == null || obj.Progress === '' ? null : parsePercentCell(obj.Progress);
+    if (obj.Progress != null && obj.Progress !== '' && Progress == null) err('Progress', `進度% 無效：${obj.Progress}`);
+    if (Progress != null && (Progress < 0 || Progress > 100)) err('Progress', `進度% 超出 0–100：${obj.Progress}`);
+    let StartDate = null; let EndDate = null; let LastUpdated = null;
+    if (obj.StartDate != null && obj.StartDate !== '') {
+      StartDate = parseDateCell(obj.StartDate);
+      if (!StartDate) err('StartDate', `開始日期無效：${obj.StartDate}`);
+    }
+    if (obj.EndDate != null && obj.EndDate !== '') {
+      EndDate = parseDateCell(obj.EndDate);
+      if (!EndDate) err('EndDate', `結束日期無效：${obj.EndDate}`);
+    }
+    if (obj.LastUpdated != null && obj.LastUpdated !== '') {
+      LastUpdated = parseDateCell(obj.LastUpdated);
+      if (!LastUpdated) err('LastUpdated', `更新日期無效：${obj.LastUpdated}`);
+    }
+    if (StartDate && EndDate && EndDate < StartDate) err('EndDate', `結束日期 ${EndDate} 早於開始日期 ${StartDate}`);
+    let Priority = normalizePriority(obj.Priority);
+    if (obj.Priority != null && obj.Priority !== '' && !Priority) err('Priority', `優先級無效：${obj.Priority}（請填 High/Med/Low 或 高/中/低）`);
+    if (!Priority) Priority = 'Med';
+    const StatusReason = t(obj.StatusReason);
+    if ((Status === 'Y' || Status === 'R') && !StatusReason) warn('StatusReason', '黃/紅燈建議填寫燈號原因');
+    if (LastUpdated) {
+      const staleDays = ctx?.staleDays ?? 14;
+      const age = daysBetween(LastUpdated, ctx?.today ?? todayISO());
+      if (age > staleDays) warn('LastUpdated', `資料已 ${age} 天未更新（超過 ${staleDays} 天）`);
+    }
+    const hasError = issues.some((i) => i.severity === 'error');
+    if (hasError) return { row: null, issues };
+    return { row: { ProjectID, ProjectName, PM, Status, StatusReason, Progress, StartDate, EndDate, Priority, LastUpdated }, issues };
+  }
+
+  if (sheet === 'Challenges') {
+    const ProjectID = t(obj.ProjectID);
+    const Challenge = t(obj.Challenge);
+    if (!ProjectID) err('ProjectID', '缺少專案編號（ProjectID）');
+    else if (ctx?.projectIds && !ctx.projectIds.has(ProjectID)) err('ProjectID', `未知的專案編號：${ProjectID}`);
+    if (!Challenge) err('Challenge', '缺少挑戰說明（Challenge）');
+    const Impact = normalizeImpact(obj.Impact);
+    if (!Impact) err('Impact', `影響無效：${obj.Impact ?? ''}（請填 High/Med/Low 或 高/中/低）`);
+    let DueDate = null;
+    if (obj.DueDate != null && obj.DueDate !== '') {
+      DueDate = parseDateCell(obj.DueDate);
+      if (!DueDate) err('DueDate', `期限無效：${obj.DueDate}`);
+    }
+    let Status = normalizeOpenClosed(obj.Status);
+    if (obj.Status != null && obj.Status !== '' && !Status) err('Status', `狀態無效：${obj.Status}（請填 Open/Closed）`);
+    if (!Status) Status = 'Open';
+    const hasError = issues.some((i) => i.severity === 'error');
+    if (hasError) return { row: null, issues };
+    return { row: { ProjectID, Challenge, Impact, Owner: t(obj.Owner), Ask: t(obj.Ask), DueDate, Status }, issues };
+  }
+
+  if (sheet === 'Milestones') {
+    const ProjectID = t(obj.ProjectID);
+    const Milestone = t(obj.Milestone);
+    if (!ProjectID) err('ProjectID', '缺少專案編號（ProjectID）');
+    else if (ctx?.projectIds && !ctx.projectIds.has(ProjectID)) err('ProjectID', `未知的專案編號：${ProjectID}`);
+    if (!Milestone) err('Milestone', '缺少里程碑（Milestone）');
+    let DueDate = null;
+    if (obj.DueDate == null || obj.DueDate === '') err('DueDate', '缺少到期日（DueDate）');
+    else {
+      DueDate = parseDateCell(obj.DueDate);
+      if (!DueDate) err('DueDate', `到期日無效：${obj.DueDate}`);
+    }
+    const Status = normalizeMilestoneStatus(obj.Status);
+    if (!Status) err('Status', `狀態無效：${obj.Status ?? ''}（請填 Done/On track/At risk/Late 或 完成/正常/有風險/延遲）`);
+    const hasError = issues.some((i) => i.severity === 'error');
+    if (hasError) return { row: null, issues };
+    return { row: { ProjectID, Milestone, DueDate, Status }, issues };
+  }
+
+  if (sheet === 'Allocation') {
+    const Member = t(obj.Member);
+    const ProjectID = t(obj.ProjectID);
+    if (!Member) err('Member', '缺少成員（Member）');
+    if (!ProjectID) err('ProjectID', '缺少專案編號（ProjectID）');
+    else if (ctx?.projectIds && !ctx.projectIds.has(ProjectID)) err('ProjectID', `未知的專案編號：${ProjectID}`);
+    let Allocation = obj.Allocation == null || obj.Allocation === '' ? null : parsePercentCell(obj.Allocation);
+    if (Allocation == null) err('Allocation', `投入% 無效或缺少：${obj.Allocation ?? ''}`);
+    else if (Allocation < 0 || Allocation > 100) err('Allocation', `投入% 超出 0–100：${obj.Allocation}`);
+    let Capacity = null;
+    if (obj.Capacity != null && obj.Capacity !== '') {
+      Capacity = parsePercentCell(obj.Capacity);
+      if (Capacity == null) err('Capacity', `可用% 無效：${obj.Capacity}`);
+      else if (Capacity <= 0 || Capacity > 100) err('Capacity', `可用% 超出範圍 (0,100]：${obj.Capacity}`);
+    }
+    const hasError = issues.some((i) => i.severity === 'error');
+    if (hasError) return { row: null, issues };
+    return { row: { Member, Role: t(obj.Role), ProjectID, Allocation, Capacity }, issues };
+  }
+  return { row: null, issues };
+}
+
+function sheetToRows(ws) {
+  // array-of-arrays, keep raw values, don't coerce dates yet
+  const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+  return aoa;
+}
+
+function isEmptyRow(r) {
+  return !r || r.every((c) => c == null || String(c).trim() === '');
+}
+
+export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
+  const issues = [];
+  const rows = [];
+  if (!aoa || aoa.length === 0) {
+    issues.push({ file: fileName, sheet: sheetName, row: 1, column: '', severity: 'error', message: `缺少工作表或工作表為空：${sheetName}` });
+    return { rows, issues };
+  }
+  const header = aoa[0];
+  const { mapping, missing, unknownCols } = mapHeaders(sheetName, header);
+  if (missing.length > 0) {
+    issues.push({ file: fileName, sheet: sheetName, row: 1, column: missing.join(','), severity: 'error', message: `缺少必要欄位：${missing.join('、')}` });
+    return { rows, issues };
+  }
+  if (unknownCols.length > 0) {
+    issues.push({ file: fileName, sheet: sheetName, row: 1, column: unknownCols.map((c) => c.name).join(','), severity: 'info', message: `忽略未知欄位：${unknownCols.map((c) => c.name).join('、')}` });
+  }
+  const seenProjectIds = new Set();
+  const projectIds = ctx?.projectIds;
+  for (let r = 1; r < aoa.length; r++) {
+    const raw = aoa[r];
+    if (isEmptyRow(raw)) continue;
+    const rowNum = r + 1;
+    const obj = {};
+    for (const [ci, key] of Object.entries(mapping)) obj[key] = raw[Number(ci)];
+    const effCtx = sheetName === 'Projects' ? ctx : { ...ctx, projectIds: ctx?.mergedProjectIds ?? projectIds };
+    const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx);
+    for (const i of ri) issues.push({ file: fileName, ...i });
+    if (!row) continue;
+    if (sheetName === 'Projects') {
+      if (seenProjectIds.has(row.ProjectID)) {
+        issues.push({ file: fileName, sheet: sheetName, row: rowNum, column: 'ProjectID', severity: 'error', message: `同一檔案內重複的專案編號：${row.ProjectID}` });
+        continue;
+      }
+      seenProjectIds.add(row.ProjectID);
+    }
+    rows.push(row);
+  }
+  return { rows, issues };
+}
+
+// Parse a SheetJS workbook object. projectIds context: validate Projects first, then others against merged ids.
+export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
+  const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14 };
+  const issues = [];
+  const dataset = emptyDataset();
+  const available = new Set(wb.SheetNames || []);
+  // Accept sheet names case-insensitively among canonical names
+  const findSheet = (name) => (wb.SheetNames || []).find((s) => s.trim().toLowerCase() === name.toLowerCase());
+  let projectRows = [];
+  const ps = findSheet('Projects');
+  if (!ps) {
+    issues.push({ file: fileName, sheet: 'Projects', row: 1, column: '', severity: 'error', message: '缺少必要工作表：Projects' });
+  } else {
+    const aoa = sheetToRows(wb.Sheets[ps]);
+    const out = parseSheetAOA('Projects', aoa, fileName, ctx);
+    projectRows = out.rows;
+    issues.push(...out.issues);
+  }
+  dataset.projects = projectRows;
+  const mergedProjectIds = new Set(projectRows.map((p) => p.ProjectID));
+  const ctx2 = { ...ctx, mergedProjectIds };
+  for (const name of ['Challenges', 'Milestones', 'Allocation']) {
+    const sn = findSheet(name);
+    if (!sn) continue; // optional sheets may be absent (template has all, but import tolerates)
+    const aoa = sheetToRows(wb.Sheets[sn]);
+    const out = parseSheetAOA(name, aoa, fileName, ctx2);
+    issues.push(...out.issues);
+    if (name === 'Challenges') dataset.challenges = out.rows;
+    if (name === 'Milestones') dataset.milestones = out.rows;
+    if (name === 'Allocation') dataset.allocation = out.rows;
+  }
+  void available;
+  return { dataset, issues };
+}
+
+export function parseFileBuffer(buffer, fileName, opts = {}) {
+  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
+  // CSV files read as single-sheet workbook; detect sheet type from header.
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.csv')) {
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const aoa = sheetToRows(ws);
+    if (!aoa || aoa.length === 0) {
+      return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: 'CSV 為空' }] };
+    }
+    const detected = detectSheetType(aoa[0]);
+    if (!detected) {
+      return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }] };
+    }
+    const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14 };
+    // For CSV single-sheet: Projects validated directly; others need projectIds only if projects known — skip unknown-ProjectID check when standalone? No: check against empty set would flag all rows. So only enforce when sheet is Projects or when caller merges. For single CSV of non-Projects, skip ProjectID existence check (merge step re-checks).
+    const skipCheck = detected !== 'Projects';
+    const out = parseSheetAOA(detected, aoa, fileName, skipCheck ? { ...ctx, mergedProjectIds: null, projectIds: null } : ctx);
+    const dataset = emptyDataset();
+    if (detected === 'Projects') dataset.projects = out.rows;
+    if (detected === 'Challenges') dataset.challenges = out.rows;
+    if (detected === 'Milestones') dataset.milestones = out.rows;
+    if (detected === 'Allocation') dataset.allocation = out.rows;
+    return { dataset, issues: out.issues, detected };
+  }
+  return parseWorkbook(wb, fileName, opts);
+}
+
+export function revalidateMerged(dataset, fileName = '合併檢查', opts = {}) {
+  // Re-check cross references after merge (unknown ProjectID) — used by merge + tests.
+  const issues = [];
+  const ids = new Set(dataset.projects.map((p) => p.ProjectID));
+  const check = (rows, sheet) => {
+    rows.forEach((r) => {
+      if (!ids.has(r.ProjectID)) {
+        issues.push({ file: fileName, sheet, row: 0, column: 'ProjectID', severity: 'error', message: `未知的專案編號：${r.ProjectID}` });
+      }
+    });
+  };
+  check(dataset.challenges, 'Challenges');
+  check(dataset.milestones, 'Milestones');
+  check(dataset.allocation, 'Allocation');
+  void opts;
+  return issues;
+}
