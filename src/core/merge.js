@@ -43,20 +43,42 @@ export function mergeDataset(base, incoming, opts = {}) {
     };
     return { dataset: resolveConflicts(ds, warnings, base), warnings };
   }
-  const keepProjects = base.projects.filter((p) => !pms.has(p.PM));
-  const keepIds = new Set(keepProjects.map((p) => p.ProjectID));
+  // Cross-PM conflict on the same ProjectID: the side with the later
+  // LastUpdated wins the WHOLE group (project row + its challenges /
+  // milestones / allocation rows). The loser's detail rows are dropped here,
+  // otherwise e.g. two 60% allocations would sum to a phantom 120%.
+  const incomingById = new Map(incoming.projects.map((p) => [p.ProjectID, p]));
+  const droppedBaseIds = new Set(); // incoming wins: drop base rows of this ID
+  const droppedIncomingIds = new Set(); // base wins: drop incoming rows of this ID
+  for (const bp of base.projects) {
+    if (pms.has(bp.PM)) continue; // replaced PM: whole group removed below anyway
+    const ip = incomingById.get(bp.ProjectID);
+    if (ip && ip.PM !== bp.PM) {
+      const incWins = (ip.LastUpdated || '') >= (bp.LastUpdated || '');
+      const winner = incWins ? ip : bp;
+      const loser = incWins ? bp : ip;
+      (incWins ? droppedBaseIds : droppedIncomingIds).add(bp.ProjectID);
+      warnings.push({
+        file: '合併', sheet: 'Projects', row: 0, column: 'ProjectID', severity: 'warning',
+        message: `專案 ${bp.ProjectID} 在 ${bp.PM} 與 ${ip.PM} 的檔案中重複，保留更新較新的 ${winner.PM}（${winner.LastUpdated || '無更新日期'}）整組資料（含挑戰/里程碑/投入明細）；捨棄 ${loser.PM}（${loser.LastUpdated || '無更新日期'}）的同專案列與明細`,
+      });
+    }
+  }
+  const keepProjects = base.projects.filter((p) => !pms.has(p.PM) && !droppedBaseIds.has(p.ProjectID));
+  const finalIncomingProjects = incoming.projects.filter((p) => !droppedIncomingIds.has(p.ProjectID));
   // Keep challenges/milestones/allocations whose project's PM is NOT being replaced.
   const basePmap = projectMap(base);
   const keepIf = (row) => {
+    if (droppedBaseIds.has(row.ProjectID)) return false;
     const bp = basePmap.get(row.ProjectID);
     if (!bp) return true; // orphan: keep, flagged later
     return !pms.has(bp.PM);
   };
   const ds = {
-    projects: [...keepProjects, ...incoming.projects],
-    challenges: [...base.challenges.filter(keepIf), ...incoming.challenges],
-    milestones: [...base.milestones.filter(keepIf), ...incoming.milestones],
-    allocation: [...base.allocation.filter(keepIf), ...incoming.allocation],
+    projects: [...keepProjects, ...finalIncomingProjects],
+    challenges: [...base.challenges.filter(keepIf), ...incoming.challenges.filter((r) => !droppedIncomingIds.has(r.ProjectID))],
+    milestones: [...base.milestones.filter(keepIf), ...incoming.milestones.filter((r) => !droppedIncomingIds.has(r.ProjectID))],
+    allocation: [...base.allocation.filter(keepIf), ...incoming.allocation.filter((r) => !droppedIncomingIds.has(r.ProjectID))],
   };
   return { dataset: resolveConflicts(ds, warnings, base), warnings };
 }

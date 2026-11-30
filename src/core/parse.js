@@ -121,6 +121,28 @@ function validateRow(sheet, obj, rowNum, ctx) {
   return { row: null, issues };
 }
 
+// Decode CSV bytes: UTF-8 with or without BOM; fall back to Big5
+// (common for CSVs saved by Traditional-Chinese Excel) with an explicit note.
+// Pure and unit-tested.
+export function decodeCsvBytes(u8) {
+  const bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
+  let hadBOM = false;
+  let body = bytes;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    hadBOM = true;
+    body = bytes.slice(3);
+  }
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(body), encoding: hadBOM ? 'utf8-bom' : 'utf8', hadBOM };
+  } catch {
+    return { text: new TextDecoder('big5').decode(body), encoding: 'big5', hadBOM };
+  }
+}
+
+function toU8(buffer) {
+  return buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+}
+
 function sheetToRows(ws) {
   // array-of-arrays, keep raw values, don't coerce dates yet
   const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
@@ -190,7 +212,11 @@ export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
     issues.push(...out.issues);
   }
   dataset.projects = projectRows;
-  const mergedProjectIds = new Set(projectRows.map((p) => p.ProjectID));
+  // Details may reference projects from other files in the same import batch
+  // (e.g. an Allocation CSV uploaded together with a Projects CSV), so the
+  // validation set is the union of this file's IDs and caller-supplied IDs.
+  const known = opts.knownProjectIds ? new Set(opts.knownProjectIds) : new Set();
+  const mergedProjectIds = new Set([...projectRows.map((p) => p.ProjectID), ...known]);
   const ctx2 = { ...ctx, mergedProjectIds };
   for (const name of ['Challenges', 'Milestones', 'Allocation']) {
     const sn = findSheet(name);
@@ -206,32 +232,67 @@ export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
   return { dataset, issues };
 }
 
-export function parseFileBuffer(buffer, fileName, opts = {}) {
-  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
-  // CSV files read as single-sheet workbook; detect sheet type from header.
-  const lower = fileName.toLowerCase();
-  if (lower.endsWith('.csv')) {
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    const aoa = sheetToRows(ws);
-    if (!aoa || aoa.length === 0) {
-      return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: 'CSV 為空' }] };
-    }
-    const detected = detectSheetType(aoa[0]);
-    if (!detected) {
-      return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }] };
-    }
-    const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14 };
-    // For CSV single-sheet: Projects validated directly; others need projectIds only if projects known — skip unknown-ProjectID check when standalone? No: check against empty set would flag all rows. So only enforce when sheet is Projects or when caller merges. For single CSV of non-Projects, skip ProjectID existence check (merge step re-checks).
-    const skipCheck = detected !== 'Projects';
-    const out = parseSheetAOA(detected, aoa, fileName, skipCheck ? { ...ctx, mergedProjectIds: null, projectIds: null } : ctx);
-    const dataset = emptyDataset();
-    if (detected === 'Projects') dataset.projects = out.rows;
-    if (detected === 'Challenges') dataset.challenges = out.rows;
-    if (detected === 'Milestones') dataset.milestones = out.rows;
-    if (detected === 'Allocation') dataset.allocation = out.rows;
-    return { dataset, issues: out.issues, detected };
+// Parse a CSV given as raw bytes. Decoding is explicit (not left to SheetJS
+// codepage sniffing) so UTF-8 without BOM is never garbled; Big5 falls back
+// with an info-level note. Association validation matches xlsx: detail rows
+// are checked against opts.knownProjectIds (union with same-batch Projects).
+export function parseCsvBytes(u8, fileName, opts = {}) {
+  const { text, encoding } = decodeCsvBytes(u8);
+  let wb;
+  try {
+    wb = XLSX.read(text, { type: 'string', cellDates: true });
+  } catch (e) {
+    return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: `CSV 解析失敗：${e?.message || e}` }], detected: null };
   }
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const aoa = sheetToRows(ws);
+  if (!aoa || aoa.length === 0) {
+    return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: 'CSV 為空' }], detected: null };
+  }
+  const detected = detectSheetType(aoa[0]);
+  if (!detected) {
+    return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }], detected: null };
+  }
+  const issues = [];
+  if (encoding === 'big5') {
+    issues.push({ file: fileName, sheet: detected, row: 1, column: '', severity: 'info', message: '此 CSV 非 UTF-8，已改用 Big5 解碼；建議另存為 UTF-8（含 BOM）後重新匯入' });
+  }
+  const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14 };
+  const known = opts.knownProjectIds ? new Set(opts.knownProjectIds) : null;
+  // Same rule as xlsx: details must reference a known ProjectID. When the
+  // caller supplies no ID set (standalone parse), the check is skipped and
+  // parseFilesBatch / merge re-checks with the batch union.
+  const out = parseSheetAOA(detected, aoa, fileName, known ? { ...ctx, mergedProjectIds: known, projectIds: known } : { ...ctx, mergedProjectIds: null, projectIds: null });
+  issues.push(...out.issues);
+  const dataset = emptyDataset();
+  if (detected === 'Projects') dataset.projects = out.rows;
+  if (detected === 'Challenges') dataset.challenges = out.rows;
+  if (detected === 'Milestones') dataset.milestones = out.rows;
+  if (detected === 'Allocation') dataset.allocation = out.rows;
+  return { dataset, issues, detected };
+}
+
+export function parseFileBuffer(buffer, fileName, opts = {}) {
+  const lower = fileName.toLowerCase();
+  const u8 = toU8(buffer);
+  if (lower.endsWith('.csv')) {
+    return parseCsvBytes(u8, fileName, opts);
+  }
+  const wb = XLSX.read(u8, { type: 'array', cellDates: true });
   return parseWorkbook(wb, fileName, opts);
+}
+
+// Parse a batch of files (one import action, possibly multi-file). Two passes
+// so that a detail CSV uploaded together with its Projects CSV validates
+// against the batch union — same association rule as a self-contained xlsx.
+export function parseFilesBatch(entries, opts = {}) {
+  const existing = new Set(opts.existingProjectIds ?? []);
+  const first = entries.map((e) => parseFileBuffer(e.buffer, e.name, { ...opts, knownProjectIds: existing }));
+  const batchIds = new Set(existing);
+  for (const r of first) for (const p of r.dataset.projects) batchIds.add(p.ProjectID);
+  const grown = [...batchIds].some((id) => !existing.has(id));
+  if (!grown) return first;
+  return entries.map((e) => parseFileBuffer(e.buffer, e.name, { ...opts, knownProjectIds: batchIds }));
 }
 
 export function revalidateMerged(dataset, fileName = '合併檢查', opts = {}) {

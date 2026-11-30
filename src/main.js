@@ -1,8 +1,8 @@
 import * as XLSX from 'xlsx';
 import { SHEETS, todayISO } from './core/schema.js';
-import { parseFileBuffer, emptyDataset } from './core/parse.js';
+import { parseFilesBatch, emptyDataset } from './core/parse.js';
 import { mergeDataset } from './core/merge.js';
-import { ragCounts, groupProjectsByPM, applyFilters, overdueMilestones, upcomingMilestones, memberLoads, healthScore, perPMOverview, milestoneClass, DEFAULTS } from './core/metrics.js';
+import { ragCounts, groupProjectsByPM, applyFilters, overdueMilestones, upcomingMilestones, memberLoads, visibleLoads, healthScore, perPMOverview, milestoneClass, DEFAULTS } from './core/metrics.js';
 import { flaggedItemsCSV, issuesCSV } from './core/export.js';
 import { buildDemoData } from './core/demo.js';
 
@@ -54,7 +54,10 @@ function render() {
   const today = effToday();
   const counts = ragCounts(f.projects);
   const overdue = overdueMilestones(f.milestones, { today });
-  const loads = memberLoads(dataset, { ...settings, today });
+  // Workload + overload KPI follow the filters: related members only, but
+  // each member's total stays cross-PM (global), so overload is not hidden.
+  const allLoads = memberLoads(dataset, { ...settings, today });
+  const loads = visibleLoads(allLoads, f);
   const overloaded = loads.filter((l) => l.band === 'red').length;
   const health = healthScore(f, { ...settings, today, horizonWeeks: horizon });
   const kpis = document.getElementById('kpis');
@@ -76,7 +79,7 @@ function render() {
   h.appendChild(el('div', `${health.score}`, 'n')); h.appendChild(el('div', `部門健康分數 ${health.bandLabel}`, 'l'));
   kpis.appendChild(h);
 
-  renderRAG(f); renderChallenges(f, today); renderLoad(loads); renderMilestones(f, today); renderPM(f, today);
+  renderRAG(f); renderChallenges(f, today); renderLoad(loads); renderMilestones(f, today); renderPM(f, today, allLoads);
   document.getElementById('dataTime').textContent = meta.updatedAt ? `資料更新時間 ${meta.updatedAt}｜${meta.files.join(', ')}` : '無資料';
   // PM filter options
   const pms = [...new Set(dataset.projects.map((p) => p.PM))].sort();
@@ -104,16 +107,36 @@ function showMore(title, items, renderItem) {
   openModal(`${title}（共 ${items.length}）`, d);
 }
 
+// How many fixed-height rows fit in a panel body right now. Panels are sized
+// by the viewport grid (independent of content), so clientHeight is stable
+// across renders; on resize we re-render (see init).
+function fitCount(bodyEl, rowH, reserved = 48) {
+  const h = bodyEl.clientHeight;
+  if (!h) return 6;
+  return Math.max(2, Math.floor((h - reserved) / rowH));
+}
+
 function renderRAG(f) {
   const body = document.getElementById('ragBody'); body.innerHTML = '';
   const groups = groupProjectsByPM(f.projects);
   if (!groups.length) { body.appendChild(el('div', '尚無資料：請匯入檔案或載入範例資料。', 'empty')); return; }
   const sym = { R: '●紅', Y: '▲黃', G: '✓綠' };
-  let shown = 0; const MAX = 30; const rest = [];
+  // Fill the actual panel height instead of a fixed row count.
+  const avail = body.clientHeight - 40; // reserve space for the "+N 更多" button
+  const H_ROW = 46, H_GRP = 30;
+  let used = 0;
+  const rest = [];
+  let spilled = false;
   for (const g of groups) {
     const gd = el('div', null, 'pmgroup');
     gd.appendChild(el('h3', `${g.pm}（${g.projects.length}）`));
+    if (!spilled) {
+      if (used + H_GRP > avail && used > 0) { spilled = true; }
+      else used += H_GRP;
+    }
     for (const p of g.projects) {
+      if (spilled || used + H_ROW > avail) { spilled = true; rest.push(p); continue; }
+      used += H_ROW;
       const row = el('div', null, 'proj');
       const dot = el('span', sym[p.Status], `dot ${p.Status}`);
       row.appendChild(dot);
@@ -132,9 +155,9 @@ function renderRAG(f) {
         if (age > settings.staleDays) row.appendChild(el('span', `未更新 ${age} 天`, 'stale'));
       }
       row.onclick = () => openDrawer(p);
-      if (shown < MAX) { gd.appendChild(row); shown++; } else rest.push(p);
+      gd.appendChild(row);
     }
-    body.appendChild(gd);
+    if ([...gd.children].length > 1) body.appendChild(gd);
   }
   if (rest.length) {
     const b = el('button', `+${rest.length} 更多`); b.onclick = () => showMore('專案燈號', rest, (p) => { const d = el('div', `${p.PM} ${p.ProjectName} ${p.Status}`); return d; });
@@ -147,7 +170,7 @@ function renderChallenges(f, today) {
   const w = { High: 0, Med: 1, Low: 2 };
   const list = f.challenges.filter((c) => c.Status !== 'Closed').sort((a, b) => (w[a.Impact] - w[b.Impact]) || ((a.DueDate || '9999') < (b.DueDate || '9999') ? -1 : 1)).slice(0, 50);
   if (!list.length) { body.appendChild(el('div', '無進行中的挑戰。')); return; }
-  const MAX = 8; let i = 0;
+  const MAX = fitCount(body, 64, 48); let i = 0;
   for (const c of list) {
     if (i >= MAX) break; i++;
     const d = el('div');
@@ -166,24 +189,42 @@ function renderMilestones(f, today) {
   const end = addDays(today, horizon * 7);
   const overdue = f.milestones.filter((m) => milestoneClass(m, today) === 'overdue');
   const up = f.milestones.filter((m) => m.Status !== 'Done' && m.DueDate && m.DueDate >= today && m.DueDate <= end);
+  const nameById = new Map(dataset.projects.map((p) => [p.ProjectID, p.ProjectName]));
+  const pmById = new Map(dataset.projects.map((p) => [p.ProjectID, p.PM]));
+  const tip = (m) => `${nameById.get(m.ProjectID) || m.ProjectID}（${pmById.get(m.ProjectID) || ''}）\n${m.Milestone} ${m.DueDate} ${m.Status}`;
   const wrap = el('div', null, 'tl');
   const lane = el('div', null, 'lane');
   lane.appendChild(el('b', `逾期（${overdue.length}）`));
-  overdue.slice(0, 6).forEach((m) => { const d = el('div', `${m.Milestone} ${m.DueDate}`); d.style.color = 'var(--red)'; d.title = `${m.ProjectID}`; lane.appendChild(d); });
-  if (overdue.length > 6) { const b = el('button', `+${overdue.length - 6} 更多`); b.onclick = () => showMore('逾期里程碑', overdue, (m) => el('div', `${m.ProjectID} ${m.Milestone} ${m.DueDate} ${m.Status}`)); lane.appendChild(b); }
+  const laneMax = Math.max(2, fitCount(body, 26, 120));
+  overdue.slice(0, laneMax).forEach((m) => { const d = el('div', `${m.Milestone} ${m.DueDate}`); d.style.color = 'var(--red)'; d.title = tip(m); lane.appendChild(d); });
+  if (overdue.length > laneMax) { const b = el('button', `+${overdue.length - laneMax} 更多`); b.onclick = () => showMore('逾期里程碑', overdue, (m) => el('div', `${m.ProjectID} ${m.Milestone} ${m.DueDate} ${m.Status}`)); lane.appendChild(b); }
   wrap.appendChild(lane);
   const weeks = el('div', null, 'weeks');
   weeks.style.minHeight = '120px';
-  weeks.appendChild(el('div', `${today} → ${end}（${horizon}週）`));
+  // Week ticks + labels across the horizon, and a "today" line at the left.
+  const axis = el('div', null, 'axis');
+  for (let w = 0; w <= horizon; w++) {
+    const d = addDays(today, w * 7);
+    const frac = (w * 7) / (horizon * 7);
+    const tick = el('span', null, 'tick');
+    tick.style.left = `calc(${(frac * 100).toFixed(2)}%)`;
+    const lab = el('span', d.slice(5), 'ticklab');
+    lab.style.left = `calc(${(frac * 100).toFixed(2)}%)`;
+    axis.appendChild(tick); axis.appendChild(lab);
+  }
+  const todayLine = el('span', null, 'todayline');
+  const todayLab = el('span', '今天 ' + today.slice(5), 'todaylab');
+  axis.appendChild(todayLine); axis.appendChild(todayLab);
+  weeks.appendChild(axis);
   const colors = { 'On track': '#2e7d32', 'At risk': '#e6a100', Late: '#d32f2f', Done: '#999' };
   up.forEach((m, idx) => {
     const frac = fracOf(m.DueDate, today, end);
     const dot = el('span', null, 'mmark');
-    dot.style.left = `calc(${Math.round(frac * 100)}% )`; dot.style.top = `${10 + (idx % 8) * 14}px`;
+    dot.style.left = `calc(${(frac * 100).toFixed(2)}%)`; dot.style.top = `${34 + (idx % 8) * 15}px`;
     dot.style.background = colors[m.Status] || '#333';
-    dot.title = `${m.ProjectID} ${m.Milestone} ${m.DueDate} ${m.Status}`;
+    dot.title = tip(m);
     weeks.appendChild(dot);
-    const lab = el('div', `${m.Milestone}`, ); lab.style.cssText = `position:absolute;left:calc(${Math.round(frac * 100)}% + 12px);top:${10 + (idx % 8) * 14 - 4}px;font-size:12px;white-space:nowrap;`;
+    const lab = el('div', `${m.Milestone}`, ); lab.className = 'mlab'; lab.style.cssText = `left:calc(${(frac * 100).toFixed(2)}% + 12px);top:${34 + (idx % 8) * 15 - 4}px;`;
     if (idx < 12) weeks.appendChild(lab);
   });
   wrap.appendChild(weeks);
@@ -198,7 +239,7 @@ function addDays(iso, n) { const d = new Date(iso + 'T00:00:00'); d.setDate(d.ge
 
 function renderLoad(loads) {
   const body = document.getElementById('loadBody'); body.innerHTML = '';
-  const MAX = 10;
+  const MAX = fitCount(body, 32, 60);
   loads.slice(0, MAX).forEach((l) => {
     const d = el('div', null, 'member');
     d.appendChild(el('span', `${l.member} ${l.utilization}%`, ));
@@ -218,16 +259,24 @@ function renderLoad(loads) {
   body.appendChild(legend);
 }
 
-function renderPM(f, today) {
+function renderPM(f, today, allLoads) {
   const body = document.getElementById('pmBody'); body.innerHTML = '';
-  // PM overview computed on full dataset but filtered PMs? Use dataset grouped, highlight filtered.
-  const rows = perPMOverview(dataset, { ...settings, today, horizonWeeks: horizon });
-  for (const r of rows) {
+  // Filtered subset only (all panels follow the filters); per-PM average load
+  // still uses each member's global cross-PM total.
+  const rows = perPMOverview(f, { ...settings, today, horizonWeeks: horizon, globalLoads: allLoads ?? memberLoads(dataset, { ...settings, today }) });
+  const MAX = fitCount(body, 32, 20);
+  rows.slice(0, MAX).forEach((r) => {
     const d = el('div', null, 'proj');
     d.appendChild(el('b', `${r.pm} `));
     d.appendChild(el('span', `#${r.total} R${r.counts.R}/Y${r.counts.Y}/G${r.counts.G} 逾期${r.overdue} 高挑戰${r.highChallenges} 均負載${r.avgLoad}% 分數${r.health.score}`));
     d.onclick = () => { filters.pms = [r.pm]; saveHash(); render(); };
     body.appendChild(d);
+  });
+  if (rows.length > MAX) {
+    const b = el('button', `+${rows.length - MAX} 更多`);
+    const rest = rows.slice(MAX);
+    b.onclick = () => showMore('PM 總覽', rest, (r) => el('div', `${r.pm} #${r.total} R${r.counts.R}/Y${r.counts.Y}/G${r.counts.G} 逾期${r.overdue} 分數${r.health.score}`));
+    body.appendChild(b);
   }
 }
 
@@ -274,16 +323,19 @@ function loadHash() {
 // ---- import ----
 async function handleFiles(files) {
   const replaceAll = document.getElementById('chkReplace').checked;
+  // Batch-parse first so detail CSVs validate against Projects CSVs uploaded
+  // in the same action (same association rule as a self-contained xlsx).
+  const entries = [];
+  for (const f of files) entries.push({ name: f.name, buffer: new Uint8Array(await f.arrayBuffer()) });
+  const existingIds = replaceAll ? [] : dataset.projects.map((p) => p.ProjectID);
+  const parsed = parseFilesBatch(entries, { today: effToday(), staleDays: settings.staleDays, existingProjectIds: existingIds });
   let merged = replaceAll ? emptyDataset() : dataset;
   const allIssues = [];
   const names = [];
-  for (const f of files) {
-    names.push(f.name);
-    const buf = new Uint8Array(await f.arrayBuffer());
-    const { dataset: one, issues } = parseFileBuffer(buf, f.name, { today: effToday(), staleDays: settings.staleDays });
-    allIssues.push(...issues);
-    const { dataset: next, warnings } = mergeDataset(merged, one, { replaceAll: false });
-    // re-check unknown ProjectID for single-CSV non-project imports after merge
+  for (let i = 0; i < parsed.length; i++) {
+    names.push(entries[i].name);
+    allIssues.push(...parsed[i].issues);
+    const { dataset: next, warnings } = mergeDataset(merged, parsed[i].dataset, { replaceAll: false });
     merged = next;
     allIssues.push(...warnings);
   }
@@ -397,6 +449,12 @@ async function init() {
     // empty state overlay text rendered by panels
   }
   render();
+  // Panel row counts are fitted to live heights; re-fit on viewport changes.
+  let resizeT = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeT);
+    resizeT = setTimeout(render, 150);
+  });
   // kiosk auto-rotate
   let kioskIdx = 0;
   setInterval(() => {

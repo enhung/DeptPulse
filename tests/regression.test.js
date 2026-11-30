@@ -1,0 +1,153 @@
+import { describe, it, expect } from 'vitest';
+import {
+  decodeCsvBytes, parseCsvBytes, parseFilesBatch,
+} from '../src/core/parse.js';
+import { mergeDataset } from '../src/core/merge.js';
+import {
+  memberLoads, visibleLoads, perPMOverview, healthScore,
+} from '../src/core/metrics.js';
+
+const TODAY = '2026-11-30';
+const enc = (s) => new Uint8Array(Buffer.from(s, 'utf8'));
+
+// --- 1. CSV 關聯驗證與 xlsx 一致 ---
+describe('CSV association validation', () => {
+  const csvAlloc = 'Member,Role,ProjectID,Allocation\n李工程,後端,P-X,60\n';
+  it('unknown ProjectID in Allocation CSV is an error and the row is dropped', () => {
+    const r = parseCsvBytes(enc(csvAlloc), 'allocation.csv', { today: TODAY, knownProjectIds: ['P-A'] });
+    expect(r.detected).toBe('Allocation');
+    expect(r.issues.some((i) => i.severity === 'error' && /未知的專案編號：P-X/.test(i.message) && i.row === 2)).toBe(true);
+    expect(r.dataset.allocation).toHaveLength(0);
+  });
+  it('known ProjectID passes (same rule as xlsx)', () => {
+    const r = parseCsvBytes(enc(csvAlloc), 'allocation.csv', { today: TODAY, knownProjectIds: ['P-A', 'P-X'] });
+    expect(r.issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+    expect(r.dataset.allocation).toHaveLength(1);
+  });
+  it('same-batch Projects CSV validates a detail CSV (parseFilesBatch)', () => {
+    const projects = enc('ProjectID,ProjectName,PM,Status\nP-X,測試專案,林小慧,G\n');
+    const alloc = enc(csvAlloc);
+    const out = parseFilesBatch(
+      [{ name: 'projects.csv', buffer: projects }, { name: 'allocation.csv', buffer: alloc }],
+      { today: TODAY, existingProjectIds: [] },
+    );
+    // pass 2 with the batch union: no unknown-ID error for P-X
+    const allocRes = out.find((r) => r.detected === 'Allocation');
+    expect(allocRes.issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+    expect(allocRes.dataset.allocation).toHaveLength(1);
+  });
+});
+
+// --- 1b. CSV 編碼 ---
+describe('CSV decoding', () => {
+  const csv = 'Member,Role,ProjectID,Allocation\n測試員,後端,P1,50\n';
+  it('UTF-8 without BOM keeps Chinese intact', () => {
+    const noBom = new Uint8Array(Buffer.from(csv, 'utf8'));
+    expect(noBom[0]).not.toBe(0xef);
+    const r = parseCsvBytes(noBom, 'allocation.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(r.dataset.allocation[0].Member).toBe('測試員');
+    expect(r.issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+  });
+  it('UTF-8 with BOM keeps Chinese intact', () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from(csv, 'utf8')]);
+    const r = parseCsvBytes(bom, 'allocation.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(r.dataset.allocation[0].Member).toBe('測試員');
+  });
+  it('Big5 fallback decodes with an info note', () => {
+    // 測試 in Big5: B4 FA B8 D5；其餘為 ASCII
+    const head = Buffer.from('Member,Role,ProjectID,Allocation\n', 'ascii');
+    const row = Buffer.concat([Buffer.from([0xb4, 0xfa, 0xb8, 0xd5]), Buffer.from(',,P1,50\n', 'ascii')]);
+    const big5 = new Uint8Array(Buffer.concat([head, row]));
+    const d = decodeCsvBytes(big5);
+    expect(d.encoding).toBe('big5');
+    expect(d.text).toContain('測試');
+    const r = parseCsvBytes(big5, 'allocation.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(r.dataset.allocation[0].Member).toBe('測試');
+    expect(r.issues.some((i) => i.severity === 'info' && /Big5/.test(i.message))).toBe(true);
+  });
+});
+
+// --- 2. 篩選後的負載 / KPI ---
+describe('filtered workload', () => {
+  const dataset = {
+    projects: [
+      { ProjectID: 'P1', PM: '張小芬', Status: 'G', Priority: 'Med' },
+      { ProjectID: 'P2', PM: '林小慧', Status: 'G', Priority: 'Med' },
+    ],
+    challenges: [], milestones: [],
+    allocation: [
+      { Member: '李工程', ProjectID: 'P1', Allocation: 60, Capacity: 100 },
+      { Member: '李工程', ProjectID: 'P2', Allocation: 60, Capacity: 100 }, // 跨 PM 共 120% 超載
+      { Member: '錢設計', ProjectID: 'P2', Allocation: 20, Capacity: 100 },
+    ],
+  };
+  it('narrows members but keeps global totals', () => {
+    const all = memberLoads(dataset, {});
+    expect(all.find((l) => l.member === '李工程').utilization).toBe(120);
+    const filteredAlloc = dataset.allocation.filter((a) => a.ProjectID === 'P1');
+    const vis = visibleLoads(all, { allocation: filteredAlloc });
+    expect(vis.map((l) => l.member)).toEqual(['李工程']); // 只有 P1 相關成員
+    expect(vis[0].utilization).toBe(120); // 但總量仍是跨 PM 的完整負載
+    expect(vis.filter((l) => l.band === 'red')).toHaveLength(1); // KPI 超載=1
+  });
+  it('perPMOverview avgLoad uses global totals on a filtered subset', () => {
+    const sub = { ...dataset, projects: dataset.projects.filter((p) => p.PM === '張小芬') };
+    const all = memberLoads(dataset, {});
+    const rows = perPMOverview(sub, { today: TODAY, globalLoads: all });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].avgLoad).toBe(120);
+  });
+});
+
+// --- 3. 跨 PM 衝突：落敗方明細整組捨棄 ---
+describe('cross-PM conflict drops loser details', () => {
+  const mkAlloc = (member, pid) => ({ Member: member, Role: '', ProjectID: pid, Allocation: 60, Capacity: 100 });
+  it('incoming wins: loser (base) details dropped', () => {
+    const base = {
+      projects: [{ ProjectID: 'PX', PM: 'A', LastUpdated: '2026-11-01' }],
+      challenges: [{ ProjectID: 'PX', Challenge: 'old', Impact: 'Med', Status: 'Open' }],
+      milestones: [], allocation: [mkAlloc('M1', 'PX')],
+    };
+    const incoming = {
+      projects: [{ ProjectID: 'PX', PM: 'B', LastUpdated: '2026-11-05' }],
+      challenges: [{ ProjectID: 'PX', Challenge: 'new', Impact: 'High', Status: 'Open' }],
+      milestones: [], allocation: [mkAlloc('M2', 'PX')],
+    };
+    const { dataset, warnings } = mergeDataset(base, incoming);
+    expect(dataset.projects).toHaveLength(1);
+    expect(dataset.projects[0].PM).toBe('B');
+    expect(dataset.allocation.map((a) => a.Member)).toEqual(['M2']); // M1 明細已捨棄，不會 60+60=120
+    expect(dataset.challenges.map((c) => c.Challenge)).toEqual(['new']);
+    expect(warnings.some((w) => /捨棄 A/.test(w.message) && /明細/.test(w.message))).toBe(true);
+  });
+  it('base wins: loser (incoming) details dropped', () => {
+    const base = {
+      projects: [{ ProjectID: 'PX', PM: 'A', LastUpdated: '2026-11-09' }],
+      challenges: [], milestones: [], allocation: [mkAlloc('M1', 'PX')],
+    };
+    const incoming = {
+      projects: [{ ProjectID: 'PX', PM: 'B', LastUpdated: '2026-11-02' }],
+      challenges: [], milestones: [], allocation: [mkAlloc('M2', 'PX')],
+    };
+    const { dataset, warnings } = mergeDataset(base, incoming);
+    expect(dataset.projects[0].PM).toBe('A');
+    expect(dataset.allocation.map((a) => a.Member)).toEqual(['M1']);
+    expect(warnings.some((w) => /捨棄 B/.test(w.message))).toBe(true);
+  });
+  it('no phantom overload after conflict', () => {
+    const base = {
+      projects: [{ ProjectID: 'PX', PM: 'A', LastUpdated: '2026-11-01' }],
+      challenges: [], milestones: [], allocation: [{ Member: 'M', Role: '', ProjectID: 'PX', Allocation: 60, Capacity: 100 }],
+    };
+    const incoming = {
+      projects: [{ ProjectID: 'PX', PM: 'B', LastUpdated: '2026-11-05' }],
+      challenges: [], milestones: [], allocation: [{ Member: 'M', Role: '', ProjectID: 'PX', Allocation: 60, Capacity: 100 }],
+    };
+    const { dataset } = mergeDataset(base, incoming);
+    const loads = memberLoads(dataset, {});
+    expect(loads.find((l) => l.member === 'M').utilization).toBe(60); // 不是 120
+  });
+  it('healthScore still works on merged set', () => {
+    expect(healthScore({ projects: [], challenges: [], milestones: [], allocation: [] }, { today: TODAY }).score).toBe(100);
+  });
+});

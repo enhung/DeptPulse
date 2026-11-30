@@ -110,6 +110,14 @@ export function memberLoads(dataset, opts = {}) {
   return out;
 }
 
+// Members related to a filtered project set, keeping each member's GLOBAL
+// (cross-PM) totals. Used so PM/status/priority filters narrow the workload
+// panel and the overload KPI to related members without understating loads.
+export function visibleLoads(allLoads, filteredDataset) {
+  const keep = new Set((filteredDataset.allocation || []).map((a) => memberKey(a.Member)));
+  return allLoads.filter((l) => keep.has(memberKey(l.member)));
+}
+
 const STATUS_VALUE = { G: 1, Y: 0.5, R: 0 };
 const PRIORITY_W = { High: 3, Med: 2, Low: 1 };
 
@@ -191,8 +199,10 @@ export function perPMOverview(dataset, opts = {}) {
     const high = ch.filter((c) => c.Impact === 'High').length;
     const counts = ragCounts(projects);
     const pmHealth = healthScore(sub, opts);
-    // avg team load of members on this PM's projects (their global totals)
-    const loads = memberLoads(dataset, opts);
+    // avg team load of members on this PM's projects (their global totals).
+    // Callers (filtered views) may pass precomputed global loads so the
+    // average stays cross-PM even when `dataset` itself is a filtered subset.
+    const loads = opts.globalLoads ?? memberLoads(dataset, opts);
     const membersOnPM = new Set(sub.allocation.map((a) => memberKey(a.Member)));
     const rel = loads.filter((l) => membersOnPM.has(memberKey(l.member)));
     const avgLoad = rel.length ? rel.reduce((s, x) => s + x.utilization, 0) / rel.length : 0;

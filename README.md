@@ -16,9 +16,11 @@ Department health dashboard for a department head managing several PMs: project 
 
 ## 匯入 / 合併 / 清除
 
-- 一次匯入多檔（`.xlsx` `.xls` `.csv`）；CSV 以標題列判斷表格類型。
-- **依 PM 合併**：同 PM 的舊資料被取代，其他 PM 不動。跨檔同 `ProjectID` 不同 PM 取 `LastUpdated` 較新者並警告。
+- 一次匯入多檔（`.xlsx` `.xls` `.csv`）；CSV 以標題列判斷表格類型，**關聯驗證與 xlsx 相同**：Challenges / Milestones / Allocation 的 `ProjectID` 必須存在（同批匯入的 Projects CSV 也算）；未知編號的列會進錯誤報告並略過，不會污染負載統計。
+- CSV 解碼：UTF-8（含/不含 BOM）直接正確讀取；非 UTF-8 會改用 **Big5** 解碼並在報告中以 info 提示，建議另存為 UTF-8（含 BOM）後重新匯入。
+- **依 PM 合併**：同 PM 的舊資料被取代，其他 PM 不動。跨檔同 `ProjectID` 不同 PM 時，取 `LastUpdated` 較新者**整組勝出**（專案列＋該專案的挑戰/里程碑/投入明細），落敗方的同專案列與明細整組捨棄並在「匯入檢查結果」顯示警告（避免兩份 60% 加成 phantom 120%）。
 - 「全部取代」勾選後再匯入即清空重來。「清除資料」刪除本機快取（需確認）。
+- 篩選（PM/燈號/優先級）適用所有面板：團隊負載與超載 KPI 只顯示篩選相關成員，但每人總量仍是跨 PM 全域加總；PM 總覽只列篩選中的 PM。
 - 隱私：無後端、無分析、執行時無網路請求（CSP `default-src 'self'`）。
 
 ## 健康分數（§4.3）
@@ -42,7 +44,8 @@ Health = round(0.4×Project + 0.2×Milestone + 0.2×Workload + 0.2×Challenge)
 ```bash
 npm ci
 npm run dev     # 開發伺服器
-npm test        # Vitest
+npm test        # Vitest（37 tests）
+npm run test:e2e  # Playwright 1920x1080（先 build，用 preview server；截圖存 docs/screenshots/）
 npm run build   # Vite build + 範本產生 → dist/
 ```
 
