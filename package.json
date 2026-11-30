@@ -4,6 +4,7 @@
   "description": "DeptPulse 部門健檢儀表板 — 1920x1080 department health dashboard (static, client-side only)",
   "type": "module",
   "license": "MIT",
+  "engines": { "node": ">=22.12" },
   "scripts": {
     "dev": "vite",
     "build": "npm run build:templates && vite build",

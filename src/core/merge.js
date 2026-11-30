@@ -23,6 +23,17 @@ function normMember(s) {
 export function mergeDataset(base, incoming, opts = {}) {
   const replaceAll = !!opts.replaceAll;
   const warnings = [];
+  const finish = (ds) => {
+    const resolved = resolveConflicts(ds, warnings, base);
+    // Final ProjectID set is only known here: a detail row may reference a
+    // project that was valid at parse time (same batch) but got replaced or
+    // lost its conflict (e.g. batch replaces OLD with NEW while a stale
+    // Allocation CSV still points at OLD). Such orphans are errors: report
+    // them with their original file/row and drop them so they never reach
+    // workload or other stats.
+    const errors = sweepOrphans(resolved);
+    return { dataset: resolved, warnings, errors };
+  };
   if (replaceAll) {
     const ds = {
       projects: [...incoming.projects],
@@ -30,7 +41,7 @@ export function mergeDataset(base, incoming, opts = {}) {
       milestones: [...incoming.milestones],
       allocation: [...incoming.allocation],
     };
-    return { dataset: resolveConflicts(ds, warnings), warnings };
+    return finish(ds);
   }
   const pms = new Set(incoming.projects.map((p) => p.PM));
   // If incoming has no projects but has other rows, fall back: keep base + append (used for single CSV imports).
@@ -41,7 +52,7 @@ export function mergeDataset(base, incoming, opts = {}) {
       milestones: [...base.milestones, ...incoming.milestones],
       allocation: [...base.allocation, ...incoming.allocation],
     };
-    return { dataset: resolveConflicts(ds, warnings, base), warnings };
+    return finish(ds);
   }
   // Cross-PM conflict on the same ProjectID: the side with the later
   // LastUpdated wins the WHOLE group (project row + its challenges /
@@ -80,7 +91,7 @@ export function mergeDataset(base, incoming, opts = {}) {
     milestones: [...base.milestones.filter(keepIf), ...incoming.milestones.filter((r) => !droppedIncomingIds.has(r.ProjectID))],
     allocation: [...base.allocation.filter(keepIf), ...incoming.allocation.filter((r) => !droppedIncomingIds.has(r.ProjectID))],
   };
-  return { dataset: resolveConflicts(ds, warnings, base), warnings };
+  return finish(ds);
 }
 
 function lastUpdatedOf(p) {
@@ -142,6 +153,29 @@ function resolveConflicts(ds, warnings, base = null) {
   void base;
   void todayISO;
   return ds;
+}
+
+// Drop detail rows whose ProjectID survived neither the merge nor conflict
+// resolution. Reports errors with the row's original file/row (see _src in
+// parse.js) so the user can fix the stale file. Mutates ds detail arrays.
+export function sweepOrphans(ds) {
+  const ids = new Set(ds.projects.map((p) => p.ProjectID));
+  const errors = [];
+  const sheets = { challenges: 'Challenges', milestones: 'Milestones', allocation: 'Allocation' };
+  for (const [key, sheet] of Object.entries(sheets)) {
+    const kept = [];
+    for (const r of ds[key]) {
+      if (ids.has(r.ProjectID)) { kept.push(r); continue; }
+      const src = r._src || {};
+      errors.push({
+        file: src.file || '合併檢查', sheet, row: src.row || 0, column: 'ProjectID',
+        severity: 'error',
+        message: `未知的專案編號：${r.ProjectID}（該專案不在最終資料中，該列已略過，不計入統計）`,
+      });
+    }
+    ds[key] = kept;
+  }
+  return errors;
 }
 
 export function memberKey(name) {

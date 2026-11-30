@@ -181,6 +181,12 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
     const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx);
     for (const i of ri) issues.push({ file: fileName, ...i });
     if (!row) continue;
+    if (sheetName !== 'Projects') {
+      // Source tag for post-merge orphan sweep: the final ProjectID set is
+      // only known after merging, so dropped orphan rows must still report
+      // their original file and Excel row number. Stripped before persist.
+      row._src = { file: fileName, row: rowNum };
+    }
     if (sheetName === 'Projects') {
       if (seenProjectIds.has(row.ProjectID)) {
         issues.push({ file: fileName, sheet: sheetName, row: rowNum, column: 'ProjectID', severity: 'error', message: `同一檔案內重複的專案編號：${row.ProjectID}` });

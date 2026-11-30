@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   decodeCsvBytes, parseCsvBytes, parseFilesBatch,
 } from '../src/core/parse.js';
-import { mergeDataset } from '../src/core/merge.js';
+import { mergeDataset, sweepOrphans } from '../src/core/merge.js';
+import { emptyDataset } from '../src/core/merge.js';
 import {
   memberLoads, visibleLoads, perPMOverview, healthScore,
 } from '../src/core/metrics.js';
@@ -149,5 +150,60 @@ describe('cross-PM conflict drops loser details', () => {
   });
   it('healthScore still works on merged set', () => {
     expect(healthScore({ projects: [], challenges: [], milestones: [], allocation: [] }, { today: TODAY }).score).toBe(100);
+  });
+});
+
+// --- 合併後孤兒明細（R2 阻擋項） ---
+describe('post-merge orphan sweep', () => {
+  it('batch replacing OLD with NEW drops stale details with file+row errors', () => {
+    // 既有：PM A 的 OLD＋其投入（負載 100%）
+    const first = parseFilesBatch([
+      { name: 'old_projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nOLD,舊專案,A,G\n') },
+      { name: 'old_allocation.csv', buffer: enc('Member,Role,ProjectID,Allocation\n王小明,,OLD,100\n') },
+    ], { today: TODAY, existingProjectIds: [] });
+    let base = emptyDataset();
+    for (const r of first) base = mergeDataset(base, r.dataset).dataset;
+    expect(base.projects.map((p) => p.ProjectID)).toEqual(['OLD']);
+    expect(memberLoads(base, {}).find((l) => l.member === '王小明').utilization).toBe(100);
+
+    // 同一批：只含 NEW 的專案表＋仍指向 OLD 的 Allocation CSV
+    // （解析當下 OLD 仍在既有資料中，故 parse 階段不報錯）
+    const second = parseFilesBatch([
+      { name: 'projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nNEW,新專案,A,G\n') },
+      { name: 'allocation.csv', buffer: enc('Member,Role,ProjectID,Allocation\n王小明,,OLD,100\n') },
+    ], { today: TODAY, existingProjectIds: base.projects.map((p) => p.ProjectID) });
+    let merged = base;
+    const issues = [];
+    for (const r of second) {
+      issues.push(...r.issues);
+      const m = mergeDataset(merged, r.dataset);
+      merged = m.dataset;
+      issues.push(...m.warnings, ...m.errors);
+    }
+    // 最終只剩 NEW；OLD 的投入列被捨棄並記 error（附原始檔名與列號）
+    expect(merged.projects.map((p) => p.ProjectID)).toEqual(['NEW']);
+    expect(merged.allocation).toHaveLength(0);
+    const orphan = issues.find((i) => i.severity === 'error' && /OLD/.test(i.message));
+    expect(orphan).toBeTruthy();
+    expect(orphan.file).toBe('allocation.csv');
+    expect(orphan.row).toBe(2);
+    expect(orphan.sheet).toBe('Allocation');
+    expect(memberLoads(merged, {})).toHaveLength(0); // 不再有 phantom 100%
+  });
+
+  it('sweepOrphans covers challenges/milestones and rows without _src', () => {
+    const ds = {
+      projects: [{ ProjectID: 'P1', PM: 'A' }],
+      challenges: [{ ProjectID: 'PX', Challenge: 'c', _src: { file: 'ch.csv', row: 5 } }],
+      milestones: [{ ProjectID: 'PY', Milestone: 'm' }],
+      allocation: [{ ProjectID: 'P1', Member: 'm', Allocation: 10 }],
+    };
+    const errors = sweepOrphans(ds);
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toMatchObject({ file: 'ch.csv', sheet: 'Challenges', row: 5, severity: 'error' });
+    expect(errors[1].file).toBe('合併檢查'); // 缺 _src（範例資料等）仍可報
+    expect(ds.challenges).toHaveLength(0);
+    expect(ds.milestones).toHaveLength(0);
+    expect(ds.allocation).toHaveLength(1);
   });
 });

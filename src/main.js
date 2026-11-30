@@ -40,7 +40,11 @@ function loadStored() {
   } catch { return false; }
 }
 function persist() {
-  localStorage.setItem(LS_DATA, JSON.stringify({ version: 1, dataset, updatedAt: meta.updatedAt, files: meta.files }));
+  // _src (original file/row of detail rows) is import-time metadata only.
+  localStorage.setItem(LS_DATA, JSON.stringify(
+    { version: 1, dataset, updatedAt: meta.updatedAt, files: meta.files },
+    (k, v) => (k === '_src' ? undefined : v),
+  ));
 }
 
 function readMulti(select) { return [...select.selectedOptions].map((o) => o.value); }
@@ -335,9 +339,9 @@ async function handleFiles(files) {
   for (let i = 0; i < parsed.length; i++) {
     names.push(entries[i].name);
     allIssues.push(...parsed[i].issues);
-    const { dataset: next, warnings } = mergeDataset(merged, parsed[i].dataset, { replaceAll: false });
+    const { dataset: next, warnings, errors } = mergeDataset(merged, parsed[i].dataset, { replaceAll: false });
     merged = next;
-    allIssues.push(...warnings);
+    allIssues.push(...warnings, ...errors);
   }
   dataset = merged;
   meta = { updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '), files: [...new Set([...meta.files, ...names])] };
