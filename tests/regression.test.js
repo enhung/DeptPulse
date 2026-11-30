@@ -207,3 +207,35 @@ describe('post-merge orphan sweep', () => {
     expect(ds.allocation).toHaveLength(1);
   });
 });
+
+// --- 批次順序無關（R3 阻擋項） ---
+describe('batch file order independence', () => {
+  const projBuf = () => enc('ProjectID,ProjectName,PM,Status\nNEXT,新專案,A,G\n');
+  const allocBuf = () => enc('Member,Role,ProjectID,Allocation\n王小明,,NEXT,60\n');
+  const runBatch = (order) => {
+    const files = {
+      alloc: { name: 'allocation.csv', buffer: allocBuf() },
+      proj: { name: 'projects.csv', buffer: projBuf() },
+    };
+    const entries = order.map((k) => files[k]);
+    const parsed = parseFilesBatch(entries, { today: TODAY, existingProjectIds: [] });
+    let merged = emptyDataset();
+    const issues = [];
+    for (const r of parsed) {
+      issues.push(...r.issues);
+      const m = mergeDataset(merged, r.dataset, { deferSweep: true });
+      merged = m.dataset;
+      issues.push(...m.warnings, ...m.errors);
+    }
+    issues.push(...sweepOrphans(merged));
+    return { merged, issues };
+  };
+  it.each([['alloc', 'proj'], ['proj', 'alloc']])('order %s keeps the valid row', (a, b) => {
+    const { merged, issues } = runBatch([a, b]);
+    expect(merged.projects.map((p) => p.ProjectID)).toEqual(['NEXT']);
+    expect(merged.allocation).toHaveLength(1);
+    expect(merged.allocation[0].Member).toBe('王小明');
+    expect(issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+    expect(memberLoads(merged, {}).find((l) => l.member === '王小明').utilization).toBe(60);
+  });
+});

@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import { SHEETS, todayISO } from './core/schema.js';
 import { parseFilesBatch, emptyDataset } from './core/parse.js';
-import { mergeDataset } from './core/merge.js';
+import { mergeDataset, sweepOrphans } from './core/merge.js';
 import { ragCounts, groupProjectsByPM, applyFilters, overdueMilestones, upcomingMilestones, memberLoads, visibleLoads, healthScore, perPMOverview, milestoneClass, DEFAULTS } from './core/metrics.js';
 import { flaggedItemsCSV, issuesCSV } from './core/export.js';
 import { buildDemoData } from './core/demo.js';
@@ -339,10 +339,16 @@ async function handleFiles(files) {
   for (let i = 0; i < parsed.length; i++) {
     names.push(entries[i].name);
     allIssues.push(...parsed[i].issues);
-    const { dataset: next, warnings, errors } = mergeDataset(merged, parsed[i].dataset, { replaceAll: false });
+    // Defer the orphan sweep until the whole batch is merged: sweeping per
+    // file would drop rows that are valid once a later file's projects land.
+    const { dataset: next, warnings, errors } = mergeDataset(merged, parsed[i].dataset, { replaceAll: false, deferSweep: true });
     merged = next;
     allIssues.push(...warnings, ...errors);
   }
+  // Single orphan sweep over the final ProjectID set: order-independent.
+  // True orphans (e.g. stale rows pointing at a replaced project) are
+  // reported as errors with their original file/row and dropped.
+  allIssues.push(...sweepOrphans(merged));
   dataset = merged;
   meta = { updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '), files: [...new Set([...meta.files, ...names])] };
   if (replaceAll) meta.files = names;

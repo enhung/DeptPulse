@@ -25,13 +25,12 @@ export function mergeDataset(base, incoming, opts = {}) {
   const warnings = [];
   const finish = (ds) => {
     const resolved = resolveConflicts(ds, warnings, base);
-    // Final ProjectID set is only known here: a detail row may reference a
-    // project that was valid at parse time (same batch) but got replaced or
-    // lost its conflict (e.g. batch replaces OLD with NEW while a stale
-    // Allocation CSV still points at OLD). Such orphans are errors: report
-    // them with their original file/row and drop them so they never reach
-    // workload or other stats.
-    const errors = sweepOrphans(resolved);
+    // Orphan sweep is deferred when the caller merges a whole batch:
+    // an intermediate merged set may not yet contain projects defined by
+    // files later in the same batch, so sweeping per-file would make the
+    // result depend on file order. The caller runs sweepOrphans(merged)
+    // once after the last file instead.
+    const errors = opts.deferSweep ? [] : sweepOrphans(resolved);
     return { dataset: resolved, warnings, errors };
   };
   if (replaceAll) {
