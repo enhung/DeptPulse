@@ -24,3 +24,23 @@ test('batch import order does not matter', async ({ page }) => {
   await expect(page.locator('#loadBody')).toContainText('王小明 60%');
   await expect(page.locator('#report')).toBeHidden();
 });
+
+// 更新既有專案：先有 OLD + Alice 40%，同一批（明細在前）更新為 Alice 60%。
+// 舊架構下先合併的明細會被後到的專案表以「PM 替換」刪掉且無警告。
+test('updating a project with details first keeps the new rows', async ({ page }) => {
+  await page.goto('./');
+  await page.setInputFiles('#fileInput', [
+    'tests/e2e/fixtures/upd-old-projects.csv',
+    'tests/e2e/fixtures/upd-old-allocation.csv',
+  ]);
+  await expect(page.locator('#loadBody')).toContainText('Alice 40%');
+
+  // 同一批：明細在前、專案表在後
+  await page.setInputFiles('#fileInput', [
+    'tests/e2e/fixtures/upd-new-allocation.csv',
+    'tests/e2e/fixtures/upd-new-projects.csv',
+  ]);
+  await expect(page.locator('#loadBody')).toContainText('Alice 60%');
+  await expect(page.locator('#loadBody')).not.toContainText('Alice 40%');
+  await expect(page.locator('#report')).toBeHidden();
+});

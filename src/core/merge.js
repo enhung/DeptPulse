@@ -120,6 +120,13 @@ function resolveConflicts(ds, warnings, base = null) {
     }
   }
   ds.projects = [...byId.values()];
+  pushMemberWarnings(ds, warnings);
+  void base;
+  void todayISO;
+  return ds;
+}
+
+function pushMemberWarnings(ds, warnings) {
   // Member name case/space variants + inconsistent Capacity warnings
   const memberForms = new Map(); // norm -> Set(forms)
   const capacities = new Map(); // norm -> Set(capacity)
@@ -149,9 +156,6 @@ function resolveConflicts(ds, warnings, base = null) {
       });
     }
   }
-  void base;
-  void todayISO;
-  return ds;
 }
 
 // Drop detail rows whose ProjectID survived neither the merge nor conflict
@@ -175,6 +179,98 @@ export function sweepOrphans(ds) {
     ds[key] = kept;
   }
   return errors;
+}
+
+// Batch merge: fully order-independent. The caller parses every file first;
+// this function then (1) groups incoming rows per PM into complete incoming
+// datasets (details are attributed via the union project map, so a detail
+// file needs no PM column), (2) replaces each touched PM exactly once,
+// (3) resolves cross-PM ProjectID conflicts once (later LastUpdated wins
+// the whole group; deterministic tie-break), (4) runs one orphan sweep.
+// fileResults: [{ name, dataset }]. Returns { dataset, warnings, errors }.
+export function mergeBatch(base, fileResults, opts = {}) {
+  const warnings = [];
+  void opts;
+  const DETAIL_KEYS = ['challenges', 'milestones', 'allocation'];
+  // 1. Collect incoming claims (project rows carry their PM; source tracked
+  // for loser-side detail dropping) and pool all incoming detail rows.
+  const claims = [];
+  const incomingDetails = { challenges: [], milestones: [], allocation: [] };
+  for (const fr of fileResults) {
+    const ds = fr.dataset || emptyDataset();
+    for (const p of ds.projects || []) {
+      claims.push({ row: p, pm: p.PM, lu: p.LastUpdated || '', sourceKey: 'file:' + fr.name });
+    }
+    for (const k of DETAIL_KEYS) for (const r of ds[k] || []) incomingDetails[k].push(r);
+  }
+  const incomingPMs = new Set(claims.map((c) => c.pm));
+  // 2. Winner per ProjectID among base claims (non-replaced PMs only) and
+  // incoming claims. Same-PM duplicates collapse silently (later date wins);
+  // cross-PM duplicates warn and the loser side loses its rows entirely.
+  const byId = new Map();
+  const addClaim = (id, c) => { if (!byId.has(id)) byId.set(id, []); byId.get(id).push(c); };
+  for (const p of base.projects || []) {
+    if (incomingPMs.has(p.PM)) continue; // replaced: claim vanishes with the group
+    addClaim(p.ProjectID, { row: p, pm: p.PM, lu: p.LastUpdated || '', sourceKey: 'base' });
+  }
+  for (const c of claims) addClaim(c.row.ProjectID, c);
+  const winner = new Map(); // id -> winning claim object
+  const loserSources = new Map(); // id -> Set(sourceKey), cross-PM losers only
+  const byLuDesc = (a, b) => (b.lu < a.lu ? -1 : b.lu > a.lu ? 1 : (a.sourceKey < b.sourceKey ? -1 : 1));
+  for (const [id, list] of byId) {
+    const ordered = [...list].sort(byLuDesc);
+    winner.set(id, ordered[0]);
+    if (new Set(list.map((c) => c.pm)).size > 1) {
+      loserSources.set(id, new Set(ordered.slice(1).map((c) => c.sourceKey)));
+      const parties = [...new Set(list.map((c) => c.pm))].join('、');
+      const w = ordered[0];
+      const loserPMs = [...new Set(ordered.slice(1).map((c) => c.pm))].join('、');
+      warnings.push({
+        file: '合併', sheet: 'Projects', row: 0, column: 'ProjectID', severity: 'warning',
+        message: `專案 ${id} 在 ${parties} 間重複，保留更新較新的 ${w.pm}（${w.row.LastUpdated || '無更新日期'}）整組資料（含挑戰/里程碑/投入明細）；捨棄 ${loserPMs} 的同專案列與明細`,
+      });
+    }
+  }
+  // 3. Final projects: base survivors + winning incoming claims.
+  const finalProjects = [];
+  for (const p of base.projects || []) {
+    const w = winner.get(p.ProjectID);
+    if (w && w.sourceKey === 'base') finalProjects.push(p);
+  }
+  for (const c of claims) {
+    if (winner.get(c.row.ProjectID) === c) finalProjects.push(c.row);
+  }
+  const finalIds = new Set(finalProjects.map((p) => p.ProjectID));
+  // 4. Details: base rows survive only with a base-won project; incoming rows
+  // survive unless their own source lost the conflict for that ID. Unknown
+  // IDs are left for the single sweep below (errors with file/row).
+  const ds = { projects: finalProjects, challenges: [], milestones: [], allocation: [] };
+  const basePmap = projectMap(base);
+  for (const k of DETAIL_KEYS) {
+    const rows = [];
+    for (const r of base[k] || []) {
+      const bp = basePmap.get(r.ProjectID);
+      if (bp && incomingPMs.has(bp.PM)) continue; // replaced PM group: dropped
+      const w = winner.get(r.ProjectID);
+      if (!w) rows.push(r); // no surviving project anywhere: sweep reports it
+      else if (w.sourceKey === 'base') rows.push(r);
+      // else: lost conflict — whole group already dropped, warning covers it
+    }
+    for (const r of incomingDetails[k]) {
+      if (!finalIds.has(r.ProjectID)) { rows.push(r); continue; } // sweep reports
+      const ls = loserSources.get(r.ProjectID);
+      if (!ls || ls.size === 0) { rows.push(r); continue; }
+      const sk = r._src && r._src.file ? 'file:' + r._src.file : null;
+      if (!sk || !ls.has(sk)) rows.push(r); // winner side (or sourceless): keep
+      // else: loser side's own detail rows are dropped silently here —
+      // the conflict warning above already names the discarded side.
+    }
+    ds[k] = rows;
+  }
+  pushMemberWarnings(ds, warnings);
+  // 5. One orphan sweep over the final set.
+  const errors = sweepOrphans(ds);
+  return { dataset: ds, warnings, errors };
 }
 
 export function memberKey(name) {

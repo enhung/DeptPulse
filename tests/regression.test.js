@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   decodeCsvBytes, parseCsvBytes, parseFilesBatch,
 } from '../src/core/parse.js';
-import { mergeDataset, sweepOrphans } from '../src/core/merge.js';
+import { mergeDataset, sweepOrphans, mergeBatch } from '../src/core/merge.js';
 import { emptyDataset } from '../src/core/merge.js';
 import {
   memberLoads, visibleLoads, perPMOverview, healthScore,
@@ -237,5 +237,73 @@ describe('batch file order independence', () => {
     expect(merged.allocation[0].Member).toBe('王小明');
     expect(issues.filter((i) => i.severity === 'error')).toHaveLength(0);
     expect(memberLoads(merged, {}).find((l) => l.member === '王小明').utilization).toBe(60);
+  });
+});
+
+// --- 批次合併與順序無關（R4 架構重構） ---
+describe('mergeBatch is order-independent', () => {
+  const base = {
+    projects: [
+      { ProjectID: 'P_OLD', ProjectName: '舊', PM: 'A', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-20' },
+      { ProjectID: 'P_GONE', ProjectName: '走', PM: 'A', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-20' },
+      { ProjectID: 'P_X', ProjectName: '叉', PM: 'D', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-20' },
+      { ProjectID: 'P_KEEP', ProjectName: '留', PM: 'C', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-20' },
+    ],
+    challenges: [],
+    milestones: [],
+    allocation: [
+      { Member: 'Alice', ProjectID: 'P_OLD', Allocation: 40, Capacity: 100 },
+      { Member: 'Bob', ProjectID: 'P_GONE', Allocation: 30, Capacity: 100 },
+      { Member: 'Zara', ProjectID: 'P_X', Allocation: 50, Capacity: 100 },
+      { Member: 'Ken', ProjectID: 'P_KEEP', Allocation: 20, Capacity: 100 },
+    ],
+  };
+  // 4 種情境裝在同一批：更新既有（Alice 40→60）、OLD→NEW 孤兒（Bob/chOld）、
+  // 跨 PM 衝突（P_X: A 舊 vs B 新）、未動控制組（P_KEEP/C）。
+  const mkBatch = () => [
+    { name: 'pa.csv', buffer: enc('ProjectID,ProjectName,PM,Status,LastUpdated\nP_OLD,舊,A,G,2026-11-26\nP_NEW,新,A,G,2026-11-26\n') },
+    { name: 'pb.csv', buffer: enc('ProjectID,ProjectName,PM,Status,LastUpdated\nP_X,叉,B,G,2026-11-25\n') },
+    { name: 'da.csv', buffer: enc('Member,Role,ProjectID,Allocation\nAlice,,P_OLD,60\nBob,,P_GONE,30\nYan,,P_X,60\n') },
+    { name: 'dc.csv', buffer: enc('ProjectID,Challenge,Impact\nP_NEW,ch1,High\nP_GONE,chOld,Med\n') },
+  ];
+  const canon = (res) => JSON.stringify({
+    p: res.dataset.projects.map((p) => [p.ProjectID, p.PM]).sort(),
+    a: res.dataset.allocation.map((a) => [a.Member, a.ProjectID, a.Allocation]).sort(),
+    c: res.dataset.challenges.map((c) => [c.Challenge, c.ProjectID]).sort(),
+    w: res.warnings.map((w) => w.message).sort(),
+    e: res.errors.map((e) => `${e.file}#${e.row}:${e.message}`).sort(),
+  });
+  const run = (entries) => {
+    const parsed = parseFilesBatch(entries, { today: TODAY, existingProjectIds: base.projects.map((p) => p.ProjectID) });
+    const frs = parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset }));
+    const m = mergeBatch(base, frs);
+    return { m, parseIssues: parsed.flatMap((r) => r.issues) };
+  };
+  function* permutations(arr, prefix = []) {
+    if (!arr.length) yield prefix;
+    for (let i = 0; i < arr.length; i++) {
+      yield* permutations([...arr.slice(0, i), ...arr.slice(i + 1)], [...prefix, arr[i]]);
+    }
+  }
+  it('all 24 orders give identical results', () => {
+    const results = [];
+    for (const perm of permutations(mkBatch())) {
+      const { m, parseIssues } = run(perm);
+      expect(parseIssues.filter((i) => i.severity === 'error')).toHaveLength(0);
+      results.push(canon(m));
+    }
+    expect(new Set(results).size).toBe(1);
+    // 內容斷言（任一順序）
+    const { m } = run(mkBatch());
+    expect(m.dataset.projects.map((p) => [p.ProjectID, p.PM]).sort()).toEqual([
+      ['P_KEEP', 'C'], ['P_NEW', 'A'], ['P_OLD', 'A'], ['P_X', 'B'],
+    ]);
+    expect(m.dataset.allocation.map((a) => [a.Member, a.ProjectID, a.Allocation]).sort()).toEqual([
+      ['Alice', 'P_OLD', 60], ['Ken', 'P_KEEP', 20], ['Yan', 'P_X', 60],
+    ]);
+    expect(m.dataset.challenges.map((c) => c.Challenge)).toEqual(['ch1']);
+    expect(m.warnings.filter((w) => /P_X.*重複/.test(w.message))).toHaveLength(1);
+    const orphanFiles = m.errors.map((e) => `${e.file}#${e.row}`).sort();
+    expect(orphanFiles).toEqual(['da.csv#3', 'dc.csv#3']);
   });
 });

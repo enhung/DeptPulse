@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import { SHEETS, todayISO } from './core/schema.js';
 import { parseFilesBatch, emptyDataset } from './core/parse.js';
-import { mergeDataset, sweepOrphans } from './core/merge.js';
+import { mergeBatch } from './core/merge.js';
 import { ragCounts, groupProjectsByPM, applyFilters, overdueMilestones, upcomingMilestones, memberLoads, visibleLoads, healthScore, perPMOverview, milestoneClass, DEFAULTS } from './core/metrics.js';
 import { flaggedItemsCSV, issuesCSV } from './core/export.js';
 import { buildDemoData } from './core/demo.js';
@@ -333,22 +333,14 @@ async function handleFiles(files) {
   for (const f of files) entries.push({ name: f.name, buffer: new Uint8Array(await f.arrayBuffer()) });
   const existingIds = replaceAll ? [] : dataset.projects.map((p) => p.ProjectID);
   const parsed = parseFilesBatch(entries, { today: effToday(), staleDays: settings.staleDays, existingProjectIds: existingIds });
-  let merged = replaceAll ? emptyDataset() : dataset;
+  const names = entries.map((e) => e.name);
   const allIssues = [];
-  const names = [];
-  for (let i = 0; i < parsed.length; i++) {
-    names.push(entries[i].name);
-    allIssues.push(...parsed[i].issues);
-    // Defer the orphan sweep until the whole batch is merged: sweeping per
-    // file would drop rows that are valid once a later file's projects land.
-    const { dataset: next, warnings, errors } = mergeDataset(merged, parsed[i].dataset, { replaceAll: false, deferSweep: true });
-    merged = next;
-    allIssues.push(...warnings, ...errors);
-  }
-  // Single orphan sweep over the final ProjectID set: order-independent.
-  // True orphans (e.g. stale rows pointing at a replaced project) are
-  // reported as errors with their original file/row and dropped.
-  allIssues.push(...sweepOrphans(merged));
+  for (let i = 0; i < parsed.length; i++) allIssues.push(...parsed[i].issues);
+  // One batch merge: per-PM groups, one conflict pass, one orphan sweep —
+  // the result does not depend on file order (see mergeBatch).
+  const m = mergeBatch(replaceAll ? emptyDataset() : dataset, parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })));
+  const merged = m.dataset;
+  allIssues.push(...m.warnings, ...m.errors);
   dataset = merged;
   meta = { updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '), files: [...new Set([...meta.files, ...names])] };
   if (replaceAll) meta.files = names;
