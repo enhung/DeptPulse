@@ -199,7 +199,10 @@ export function mergeBatch(base, fileResults, opts = {}) {
   for (const fr of fileResults) {
     const ds = fr.dataset || emptyDataset();
     for (const p of ds.projects || []) {
-      claims.push({ row: p, pm: p.PM, lu: p.LastUpdated || '', sourceKey: 'file:' + fr.name });
+      // src uniquely identifies the file within the batch (see
+      // parseFilesBatch): two files may share a name, so the name alone
+      // must never decide which side loses a conflict.
+      claims.push({ row: p, pm: p.PM, lu: p.LastUpdated || '', src: p._src?.src ?? ('file:' + fr.name), file: fr.name });
     }
     for (const k of DETAIL_KEYS) for (const r of ds[k] || []) incomingDetails[k].push(r);
   }
@@ -211,20 +214,29 @@ export function mergeBatch(base, fileResults, opts = {}) {
   const addClaim = (id, c) => { if (!byId.has(id)) byId.set(id, []); byId.get(id).push(c); };
   for (const p of base.projects || []) {
     if (incomingPMs.has(p.PM)) continue; // replaced: claim vanishes with the group
-    addClaim(p.ProjectID, { row: p, pm: p.PM, lu: p.LastUpdated || '', sourceKey: 'base' });
+    addClaim(p.ProjectID, { row: p, pm: p.PM, lu: p.LastUpdated || '', src: 'base', file: '' });
   }
   for (const c of claims) addClaim(c.row.ProjectID, c);
   const winner = new Map(); // id -> winning claim object
-  const loserSources = new Map(); // id -> Set(sourceKey), cross-PM losers only
-  const byLuDesc = (a, b) => (b.lu < a.lu ? -1 : b.lu > a.lu ? 1 : (a.sourceKey < b.sourceKey ? -1 : 1));
+  const loserSources = new Map(); // id -> Set(src), cross-PM losers only
+  // Total order independent of file processing order: later date first, then
+  // PM / file / row content. Batch indices are deliberately NOT used here.
+  const noSrc = (row) => JSON.stringify(row, (k, v) => (k === '_src' ? undefined : v));
+  const claimOrder = (a, b) => (
+    (b.lu < a.lu ? -1 : b.lu > a.lu ? 1 : 0)
+    || (a.pm < b.pm ? -1 : a.pm > b.pm ? 1 : 0)
+    || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)
+    || (noSrc(a.row) < noSrc(b.row) ? -1 : 1)
+  );
   for (const [id, list] of byId) {
-    const ordered = [...list].sort(byLuDesc);
+    const ordered = [...list].sort(claimOrder);
     winner.set(id, ordered[0]);
     if (new Set(list.map((c) => c.pm)).size > 1) {
-      loserSources.set(id, new Set(ordered.slice(1).map((c) => c.sourceKey)));
-      const parties = [...new Set(list.map((c) => c.pm))].join('、');
+      loserSources.set(id, new Set(ordered.slice(1).map((c) => c.src)));
+      // Sorted for order-independent messages (same result, any file order).
+      const parties = [...new Set(list.map((c) => c.pm))].sort().join('、');
       const w = ordered[0];
-      const loserPMs = [...new Set(ordered.slice(1).map((c) => c.pm))].join('、');
+      const loserPMs = [...new Set(ordered.slice(1).map((c) => c.pm))].sort().join('、');
       warnings.push({
         file: '合併', sheet: 'Projects', row: 0, column: 'ProjectID', severity: 'warning',
         message: `專案 ${id} 在 ${parties} 間重複，保留更新較新的 ${w.pm}（${w.row.LastUpdated || '無更新日期'}）整組資料（含挑戰/里程碑/投入明細）；捨棄 ${loserPMs} 的同專案列與明細`,
@@ -235,7 +247,7 @@ export function mergeBatch(base, fileResults, opts = {}) {
   const finalProjects = [];
   for (const p of base.projects || []) {
     const w = winner.get(p.ProjectID);
-    if (w && w.sourceKey === 'base') finalProjects.push(p);
+    if (w && w.src === 'base') finalProjects.push(p);
   }
   for (const c of claims) {
     if (winner.get(c.row.ProjectID) === c) finalProjects.push(c.row);
@@ -253,14 +265,15 @@ export function mergeBatch(base, fileResults, opts = {}) {
       if (bp && incomingPMs.has(bp.PM)) continue; // replaced PM group: dropped
       const w = winner.get(r.ProjectID);
       if (!w) rows.push(r); // no surviving project anywhere: sweep reports it
-      else if (w.sourceKey === 'base') rows.push(r);
+      else if (w.src === 'base') rows.push(r);
       // else: lost conflict — whole group already dropped, warning covers it
     }
     for (const r of incomingDetails[k]) {
       if (!finalIds.has(r.ProjectID)) { rows.push(r); continue; } // sweep reports
       const ls = loserSources.get(r.ProjectID);
       if (!ls || ls.size === 0) { rows.push(r); continue; }
-      const sk = r._src && r._src.file ? 'file:' + r._src.file : null;
+      // Loser judgment by unique source id, never by bare file name.
+      const sk = r._src?.src ?? (r._src?.file ? 'file:' + r._src.file : null);
       if (!sk || !ls.has(sk)) rows.push(r); // winner side (or sourceless): keep
       // else: loser side's own detail rows are dropped silently here —
       // the conflict warning above already names the discarded side.

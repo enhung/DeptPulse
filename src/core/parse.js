@@ -181,12 +181,11 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
     const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx);
     for (const i of ri) issues.push({ file: fileName, ...i });
     if (!row) continue;
-    if (sheetName !== 'Projects') {
-      // Source tag for post-merge orphan sweep: the final ProjectID set is
-      // only known after merging, so dropped orphan rows must still report
-      // their original file and Excel row number. Stripped before persist.
-      row._src = { file: fileName, row: rowNum };
-    }
+    // Source tag on every row (projects included): file = display name (with
+    // 第N個檔案 when names collide in a batch), row = Excel row number,
+    // src = unique per-file id so conflict resolution can tell same-named
+    // files apart. Stripped before persist; never shown for project rows.
+    row._src = { file: ctx.fileLabel ?? fileName, row: rowNum, src: ctx.sourceId ?? fileName };
     if (sheetName === 'Projects') {
       if (seenProjectIds.has(row.ProjectID)) {
         issues.push({ file: fileName, sheet: sheetName, row: rowNum, column: 'ProjectID', severity: 'error', message: `同一檔案內重複的專案編號：${row.ProjectID}` });
@@ -201,7 +200,8 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
 
 // Parse a SheetJS workbook object. projectIds context: validate Projects first, then others against merged ids.
 export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
-  const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14 };
+  const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14, sourceId: opts.sourceId, fileLabel: opts.fileLabel };
+  const disp = opts.fileLabel ?? fileName; // display name for issues (disambiguated on collision)
   const issues = [];
   const dataset = emptyDataset();
   const available = new Set(wb.SheetNames || []);
@@ -210,10 +210,10 @@ export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
   let projectRows = [];
   const ps = findSheet('Projects');
   if (!ps) {
-    issues.push({ file: fileName, sheet: 'Projects', row: 1, column: '', severity: 'error', message: '缺少必要工作表：Projects' });
+    issues.push({ file: disp, sheet: 'Projects', row: 1, column: '', severity: 'error', message: '缺少必要工作表：Projects' });
   } else {
     const aoa = sheetToRows(wb.Sheets[ps]);
-    const out = parseSheetAOA('Projects', aoa, fileName, ctx);
+    const out = parseSheetAOA('Projects', aoa, disp, ctx);
     projectRows = out.rows;
     issues.push(...out.issues);
   }
@@ -228,7 +228,7 @@ export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
     const sn = findSheet(name);
     if (!sn) continue; // optional sheets may be absent (template has all, but import tolerates)
     const aoa = sheetToRows(wb.Sheets[sn]);
-    const out = parseSheetAOA(name, aoa, fileName, ctx2);
+    const out = parseSheetAOA(name, aoa, disp, ctx2);
     issues.push(...out.issues);
     if (name === 'Challenges') dataset.challenges = out.rows;
     if (name === 'Milestones') dataset.milestones = out.rows;
@@ -243,32 +243,33 @@ export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
 // with an info-level note. Association validation matches xlsx: detail rows
 // are checked against opts.knownProjectIds (union with same-batch Projects).
 export function parseCsvBytes(u8, fileName, opts = {}) {
+  const disp = opts.fileLabel ?? fileName; // display name for issues (disambiguated on collision)
   const { text, encoding } = decodeCsvBytes(u8);
   let wb;
   try {
     wb = XLSX.read(text, { type: 'string', cellDates: true });
   } catch (e) {
-    return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: `CSV 解析失敗：${e?.message || e}` }], detected: null };
+    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: `CSV 解析失敗：${e?.message || e}` }], detected: null };
   }
   const ws = wb.Sheets[wb.SheetNames[0]];
   const aoa = sheetToRows(ws);
   if (!aoa || aoa.length === 0) {
-    return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: 'CSV 為空' }], detected: null };
+    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: 'CSV 為空' }], detected: null };
   }
   const detected = detectSheetType(aoa[0]);
   if (!detected) {
-    return { dataset: emptyDataset(), issues: [{ file: fileName, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }], detected: null };
+    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }], detected: null };
   }
   const issues = [];
   if (encoding === 'big5') {
-    issues.push({ file: fileName, sheet: detected, row: 1, column: '', severity: 'info', message: '此 CSV 非 UTF-8，已改用 Big5 解碼；建議另存為 UTF-8（含 BOM）後重新匯入' });
+    issues.push({ file: disp, sheet: detected, row: 1, column: '', severity: 'info', message: '此 CSV 非 UTF-8，已改用 Big5 解碼；建議另存為 UTF-8（含 BOM）後重新匯入' });
   }
-  const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14 };
+  const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14, sourceId: opts.sourceId, fileLabel: opts.fileLabel };
   const known = opts.knownProjectIds ? new Set(opts.knownProjectIds) : null;
   // Same rule as xlsx: details must reference a known ProjectID. When the
   // caller supplies no ID set (standalone parse), the check is skipped and
   // parseFilesBatch / merge re-checks with the batch union.
-  const out = parseSheetAOA(detected, aoa, fileName, known ? { ...ctx, mergedProjectIds: known, projectIds: known } : { ...ctx, mergedProjectIds: null, projectIds: null });
+  const out = parseSheetAOA(detected, aoa, disp, known ? { ...ctx, mergedProjectIds: known, projectIds: known } : { ...ctx, mergedProjectIds: null, projectIds: null });
   issues.push(...out.issues);
   const dataset = emptyDataset();
   if (detected === 'Projects') dataset.projects = out.rows;
@@ -291,14 +292,28 @@ export function parseFileBuffer(buffer, fileName, opts = {}) {
 // Parse a batch of files (one import action, possibly multi-file). Two passes
 // so that a detail CSV uploaded together with its Projects CSV validates
 // against the batch union — same association rule as a self-contained xlsx.
+// Each file gets a unique sourceId (batch index) that mergeBatch uses to tell
+// same-named files apart; the display label gains 第N個檔案 on collision.
 export function parseFilesBatch(entries, opts = {}) {
+  const counts = {};
+  for (const e of entries) counts[e.name] = (counts[e.name] || 0) + 1;
+  const seen = {};
+  const tagged = entries.map((e, i) => {
+    seen[e.name] = (seen[e.name] || 0) + 1;
+    return {
+      ...e,
+      sourceId: `batch#${i}`,
+      fileLabel: counts[e.name] > 1 ? `${e.name}（第${seen[e.name]}個檔案）` : e.name,
+    };
+  });
   const existing = new Set(opts.existingProjectIds ?? []);
-  const first = entries.map((e) => parseFileBuffer(e.buffer, e.name, { ...opts, knownProjectIds: existing }));
+  const parseOne = (t, known) => parseFileBuffer(t.buffer, t.name, { ...opts, knownProjectIds: known, sourceId: t.sourceId, fileLabel: t.fileLabel });
+  const first = tagged.map((t) => parseOne(t, existing));
   const batchIds = new Set(existing);
   for (const r of first) for (const p of r.dataset.projects) batchIds.add(p.ProjectID);
   const grown = [...batchIds].some((id) => !existing.has(id));
   if (!grown) return first;
-  return entries.map((e) => parseFileBuffer(e.buffer, e.name, { ...opts, knownProjectIds: batchIds }));
+  return tagged.map((t) => parseOne(t, batchIds));
 }
 
 export function revalidateMerged(dataset, fileName = '合併檢查', opts = {}) {

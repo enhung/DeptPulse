@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import * as XLSX from 'xlsx';
 import {
   decodeCsvBytes, parseCsvBytes, parseFilesBatch,
 } from '../src/core/parse.js';
@@ -305,5 +306,79 @@ describe('mergeBatch is order-independent', () => {
     expect(m.warnings.filter((w) => /P_X.*重複/.test(w.message))).toHaveLength(1);
     const orphanFiles = m.errors.map((e) => `${e.file}#${e.row}`).sort();
     expect(orphanFiles).toEqual(['da.csv#3', 'dc.csv#3']);
+  });
+});
+
+// --- 同名檔案的跨 PM 衝突（R5） ---
+describe('same-name files conflict (R5)', () => {
+  const mkXlsx = (pm, lu, member, chal) => {
+    const wb = XLSX.utils.book_new();
+    wb.Sheets['Projects'] = XLSX.utils.aoa_to_sheet([
+      ['ProjectID', 'ProjectName', 'PM', 'Status', 'LastUpdated'],
+      ['PX', '叉', pm, 'G', lu],
+    ]);
+    wb.SheetNames.push('Projects');
+    wb.Sheets['Allocation'] = XLSX.utils.aoa_to_sheet([
+      ['Member', 'Role', 'ProjectID', 'Allocation'],
+      [member, '', 'PX', 60],
+    ]);
+    wb.SheetNames.push('Allocation');
+    wb.Sheets['Challenges'] = XLSX.utils.aoa_to_sheet([
+      ['ProjectID', 'Challenge', 'Impact'],
+      ['PX', chal, 'High'],
+    ]);
+    wb.SheetNames.push('Challenges');
+    return new Uint8Array(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+  };
+  const runBoth = (order) => {
+    const files = {
+      a: { name: 'DeptPulse.xlsx', buffer: mkXlsx('A', '2026-11-20', 'M1', 'chA') },
+      b: { name: 'DeptPulse.xlsx', buffer: mkXlsx('B', '2026-11-25', 'M2', 'chB') },
+    };
+    const entries = order.map((k) => files[k]);
+    const parsed = parseFilesBatch(entries, { today: TODAY, existingProjectIds: [] });
+    return mergeBatch(emptyDataset(), parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })));
+  };
+  const canonNoSrc = (m) => JSON.stringify({
+    p: m.dataset.projects.map((p) => [p.ProjectID, p.PM]).sort(),
+    a: m.dataset.allocation.map((a) => [a.Member, a.ProjectID, a.Allocation]).sort(),
+    c: m.dataset.challenges.map((c) => [c.Challenge, c.ProjectID]).sort(),
+    w: m.warnings.map((w) => w.message).sort(),
+    e: m.errors.map((e) => `${e.file}#${e.row}:${e.message}`).sort(),
+  });
+  it('keeps the winner group in both orders (details NOT dropped)', () => {
+    const r1 = runBoth(['a', 'b']);
+    const r2 = runBoth(['b', 'a']);
+    for (const m of [r1, r2]) {
+      expect(m.dataset.projects.map((p) => [p.ProjectID, p.PM])).toEqual([['PX', 'B']]);
+      expect(m.dataset.allocation.map((a) => a.Member)).toEqual(['M2']);
+      expect(m.dataset.challenges.map((c) => c.Challenge)).toEqual(['chB']);
+      expect(m.errors).toHaveLength(0);
+      expect(m.warnings.some((w) => /保留.*B.*整組/.test(w.message))).toBe(true);
+    }
+    expect(canonNoSrc(r1)).toBe(canonNoSrc(r2));
+  });
+  it('labels disambiguate same names in row sources', () => {
+    const m = runBoth(['a', 'b']);
+    expect(m.dataset.allocation[0]._src.file).toBe('DeptPulse.xlsx（第2個檔案）');
+    const m2 = runBoth(['b', 'a']);
+    expect(m2.dataset.allocation[0]._src.file).toBe('DeptPulse.xlsx（第1個檔案）');
+  });
+  it('permutations with same-named files + control file are identical', () => {
+    const ctrl = { name: 'ctrl.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP,控,C,G\n') };
+    const mk = () => ([
+      { name: 'DeptPulse.xlsx', buffer: mkXlsx('A', '2026-11-20', 'M1', 'chA') },
+      { name: 'DeptPulse.xlsx', buffer: mkXlsx('B', '2026-11-25', 'M2', 'chB') },
+      ctrl,
+    ]);
+    const outs = [];
+    const permIdx = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for (const pi of permIdx) {
+      const entries = pi.map((i) => mk()[i]);
+      const parsed = parseFilesBatch(entries, { today: TODAY, existingProjectIds: [] });
+      outs.push(canonNoSrc(mergeBatch(emptyDataset(), parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })))));
+    }
+    expect(new Set(outs).size).toBe(1);
+    expect(JSON.parse(outs[0]).p).toEqual([['P', 'C'], ['PX', 'B']]);
   });
 });

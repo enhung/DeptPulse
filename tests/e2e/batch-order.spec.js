@@ -44,3 +44,16 @@ test('updating a project with details first keeps the new rows', async ({ page }
   await expect(page.locator('#loadBody')).not.toContainText('Alice 40%');
   await expect(page.locator('#report')).toBeHidden();
 });
+
+// 同名工作簿的跨 PM 衝突：兩份都叫 DeptPulse.xlsx（不同資料夾），各有專案 PX。
+// 勝方（較新的 B）整組保留，落敗方（A）的投入必須消失，報告具名保留方。
+test('same-name workbooks conflict keeps the winner group', async ({ page }) => {
+  await page.goto('./');
+  await page.setInputFiles('#fileInput', [
+    'tests/e2e/fixtures/dup1/DeptPulse.xlsx',
+    'tests/e2e/fixtures/dup2/DeptPulse.xlsx',
+  ]);
+  await expect(page.locator('#loadBody')).toContainText('M2 60%');
+  await expect(page.locator('#loadBody')).not.toContainText('M1');
+  await expect(page.locator('#report')).toContainText('保留');
+});
