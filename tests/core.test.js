@@ -37,10 +37,16 @@ describe('template parsing & validation', () => {
     expect(parseDateCell(46000)).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(parseDateCell('bad')).toBeNull();
   });
-  it('parses percent formats', () => {
+  it('parses percent formats (unified convention)', () => {
     expect(parsePercentCell(45)).toBe(45);
     expect(parsePercentCell('45%')).toBe(45);
-    expect(parsePercentCell(0.45)).toBe(45); // xlsx percent cell
+    expect(parsePercentCell(0.45)).toBe(0.45); // 無 % 格式的純數字：字面 0.45%
+    expect(parsePercentCell(0.45, { percentFormat: true })).toBe(45); // xlsx 百分比格式儲存格
+    expect(parsePercentCell(1)).toBe(1); // 純數字 1 = 1%，不再是 100%
+    expect(parsePercentCell(1, { percentFormat: true })).toBe(100); // % 格式的 1 = 100%
+    expect(parsePercentCell('1')).toBe(1);
+    expect(parsePercentCell(0)).toBe(0);
+    expect(parsePercentCell('')).toBeNull();
   });
   it('reports row-numbered errors for each rule', () => {
     const wb = wbFromAOA({

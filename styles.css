@@ -33,7 +33,10 @@ body { font-family:"Noto Sans TC","Microsoft JhengHei","PingFang TC",system-ui,s
 .todayline{ position:absolute; left:0; top:0; bottom:-400px; width:2px; background:#d32f2f; }
 .todaylab{ position:absolute; left:4px; top:0; font-size:11px; color:#d32f2f; white-space:nowrap; }
 .mlab{ position:absolute; font-size:12px; white-space:nowrap; }
-#report{ max-height:180px; overflow:auto; background:#fff; border-top:2px solid #333; padding:8px 16px; }
+#report{ max-height:220px; overflow:auto; background:#fff; border-top:2px solid #333; padding:8px 16px; }
+.fileSummary{ margin:4px 0 8px; }
+.fileSummary .fileOk{ color:var(--green); }
+.fileSummary .fileFail{ color:var(--red); font-weight:700; }
 #drawer,#modal{ position:fixed; right:0; top:0; bottom:0; width:480px; background:#fff; border-left:2px solid #333; padding:16px; overflow:auto; z-index:10; }
 #modal{ left:10%; right:10%; width:auto; border:2px solid #333; top:10%; bottom:10%; }
 .horiz button.on{ font-weight:700; }

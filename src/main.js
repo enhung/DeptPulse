@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { SHEETS, todayISO } from './core/schema.js';
+import { SHEETS, todayISO, parseNumberSetting } from './core/schema.js';
 import { parseFilesBatch, emptyDataset } from './core/parse.js';
 import { mergeBatch } from './core/merge.js';
 import { ragCounts, groupProjectsByPM, applyFilters, overdueMilestones, upcomingMilestones, memberLoads, visibleLoads, healthScore, perPMOverview, milestoneClass, DEFAULTS } from './core/metrics.js';
@@ -329,16 +329,65 @@ async function handleFiles(files) {
   const replaceAll = document.getElementById('chkReplace').checked;
   // Batch-parse first so detail CSVs validate against Projects CSVs uploaded
   // in the same action (same association rule as a self-contained xlsx).
+  // Per-file isolation: a broken file fails alone (see parseFileBuffer) and
+  // the summary below reports each file's outcome.
   const entries = [];
   for (const f of files) entries.push({ name: f.name, buffer: new Uint8Array(await f.arrayBuffer()) });
   const existingIds = replaceAll ? [] : dataset.projects.map((p) => p.ProjectID);
   const parsed = parseFilesBatch(entries, { today: effToday(), staleDays: settings.staleDays, existingProjectIds: existingIds });
+  const fileSummaries = parsed.map((r, i) => ({
+    name: r.label ?? entries[i].name,
+    failed: !!r.failed,
+    reason: r.failedReason || '',
+    counts: {
+      projects: r.dataset.projects.length,
+      challenges: r.dataset.challenges.length,
+      milestones: r.dataset.milestones.length,
+      allocation: r.dataset.allocation.length,
+    },
+    rowErrors: r.issues.filter((x) => x.severity === 'error').length,
+  }));
+  const successCount = fileSummaries.filter((f) => !f.failed).length;
+  const failedCount = fileSummaries.length - successCount;
+  // Margaret R3：成功與否看「是否產生有效資料」，不是只看檔案能不能開。
+  const validProjects = parsed.reduce((n, r, i) => n + (fileSummaries[i].failed ? 0 : r.dataset.projects.length), 0);
+  const validDetails = parsed.reduce((n, r, i) => n + (fileSummaries[i].failed ? 0 : r.dataset.challenges.length + r.dataset.milestones.length + r.dataset.allocation.length), 0);
   const names = entries.map((e) => e.name);
   const allIssues = [];
   for (let i = 0; i < parsed.length; i++) allIssues.push(...parsed[i].issues);
+  // 整批沒有任何檔案解析成功：保留既有資料與更新資訊、不寫入快取。
+  if (successCount === 0) {
+    lastIssues = allIssues;
+    renderReport(allIssues, fileSummaries, { outcome: 'all-failed' });
+    return;
+  }
+  // 全部取代但沒有任何有效專案列：不執行取代（不得用空資料清掉既有資料）。
+  if (replaceAll && validProjects === 0) {
+    lastIssues = allIssues;
+    renderReport(allIssues, fileSummaries, { outcome: 'no-valid-projects' });
+    return;
+  }
+  // 一般合併但整批沒有任何有效資料列：未變更（既有 PM 資料不可能被清空：
+  // 無有效專案列就不會產生 PM 取代；只有明細的檔照現有規則歸屬、不受影響）。
+  if (!replaceAll && validProjects === 0 && validDetails === 0) {
+    lastIssues = allIssues;
+    renderReport(allIssues, fileSummaries, { outcome: 'no-valid-data' });
+    return;
+  }
   // One batch merge: per-PM groups, one conflict pass, one orphan sweep —
-  // the result does not depend on file order (see mergeBatch).
+  // the result does not depend on file order (see mergeBatch).「全部取代」
+  // 只用解析成功的檔案（失敗檔的資料集為空、不會納入取代範圍）。
+  const baseProjectCount = dataset.projects.length;
   const m = mergeBatch(replaceAll ? emptyDataset() : dataset, parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })));
+  // 加分防護（Margaret R3）：全部取代會讓專案數大幅減少（超過一半）時先確認。
+  if (replaceAll && baseProjectCount > 0 && m.dataset.projects.length < baseProjectCount / 2) {
+    const ok = confirm(`全部取代後專案數將從 ${baseProjectCount} 變為 ${m.dataset.projects.length}，確定要繼續？`);
+    if (!ok) {
+      lastIssues = allIssues;
+      renderReport(allIssues, fileSummaries, { outcome: 'cancelled' });
+      return;
+    }
+  }
   const merged = m.dataset;
   allIssues.push(...m.warnings, ...m.errors);
   dataset = merged;
@@ -346,19 +395,48 @@ async function handleFiles(files) {
   if (replaceAll) meta.files = names;
   lastIssues = allIssues;
   persist();
-  renderReport(allIssues);
+  renderReport(allIssues, fileSummaries, { outcome: 'ok', replaceAll, successCount, failedCount });
   render();
 }
 
-function renderReport(issues) {
+function renderReport(issues, fileSummaries = [], ctx = {}) {
   const sec = document.getElementById('report');
   const body = document.getElementById('reportBody');
   body.innerHTML = '';
   const errs = issues.filter((i) => i.severity === 'error').length;
   const warns = issues.filter((i) => i.severity === 'warning').length;
-  sec.hidden = issues.length === 0;
+  // 未變更的情境（all-failed / no-valid-projects / no-valid-data / cancelled）
+  // 即使沒有 issues 也要顯示說明；正常匯入（ok）沒有 issues 時才隱藏。
+  const outcomeLines = {
+    'all-failed': '整批沒有任何檔案解析成功：全部已跳過，未變更任何資料（既有資料與更新時間保留）。',
+    'no-valid-projects': '本次匯入沒有任何有效的專案資料，未執行全部取代：未變更任何資料（既有資料與更新時間保留）。',
+    'no-valid-data': '本次匯入沒有任何有效資料列，未變更任何資料（既有資料與更新時間保留）。',
+    cancelled: '已取消全部取代：未變更任何資料（本次選的檔案未匯入）。',
+  };
+  const outcome = outcomeLines[ctx.outcome] ? ctx.outcome : 'ok';
+  sec.hidden = issues.length === 0 && outcome === 'ok';
   const sum = el('div', `共 ${issues.length} 項：錯誤 ${errs}（該列略過）、警告 ${warns}（保留該列）。有效專案 ${dataset.projects.length} 筆。`);
   body.appendChild(sum);
+  if (outcome !== 'ok') body.appendChild(el('div', outcomeLines[outcome], 'fileFail'));
+  if (outcome === 'ok' && ctx.replaceAll && ctx.failedCount > 0) {
+    body.appendChild(el('div', `全部取代：僅以解析成功的 ${ctx.successCount} 個檔案取代既有資料（失敗 ${ctx.failedCount} 個檔案已跳過、不納入取代範圍）。`));
+  }
+  // 逐檔彙總：哪些檔案成功、哪些失敗、原因（損壞檔只影響自己）。
+  // 未變更的情境（all-failed / no-valid-projects / no-valid-data / cancelled）
+  // 逐檔文字與總結一致：檔案讀得開也只說「已解析，未套用」，不寫「已匯入」。
+  if (fileSummaries.length > 1 || fileSummaries.some((f) => f.failed)) {
+    const box = el('div', null, 'fileSummary');
+    const unchanged = outcome !== 'ok';
+    for (const f of fileSummaries) {
+      const line = f.failed
+        ? `✘ ${f.name}：失敗（${f.reason}）— 已跳過，其他檔案不受影響`
+        : unchanged
+          ? `✔ ${f.name}：已解析，未套用`
+          : `✔ ${f.name}：已匯入（專案 ${f.counts.projects}、挑戰 ${f.counts.challenges}、里程碑 ${f.counts.milestones}、投入 ${f.counts.allocation}${f.rowErrors ? `；錯誤列 ${f.rowErrors} 已略過` : ''}）`;
+      box.appendChild(el('div', line, f.failed ? 'fileFail' : unchanged ? null : 'fileOk'));
+    }
+    body.appendChild(box);
+  }
   const t = document.createElement('table');
   const tr = document.createElement('tr');
   ['檔案', '工作表', '列', '欄', '等級', '訊息'].forEach((h) => { const th = document.createElement('th'); th.textContent = h; tr.appendChild(th); });
@@ -398,11 +476,35 @@ async function init() {
     download(URL.createObjectURL(new Blob([issuesCSV(lastIssues)], { type: 'text/csv;charset=utf-8' })), 'deptpulse_import_report.csv');
   };
   document.getElementById('btnPrint').onclick = () => window.print();
-  document.getElementById('btnKiosk').onclick = () => {
-    document.body.classList.toggle('kiosk');
-    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
-    else document.exitFullscreen?.();
+  // kiosk: the class + button + carousel stay in sync with the ACTUAL
+  // fullscreen state — Esc or any other exit path fires fullscreenchange.
+  let kioskIdx = 0;
+  const syncKioskButton = () => {
+    const on = document.body.classList.contains('kiosk');
+    const b = document.getElementById('btnKiosk');
+    b.setAttribute('aria-pressed', String(on));
+    b.textContent = on ? '⛶ 退出展示' : '⛶ 展示模式';
   };
+  const exitKiosk = () => {
+    document.body.classList.remove('kiosk');
+    document.getElementById('grid').style.gridTemplateColumns = '';
+    kioskIdx = 0; // 輪播計時器歸零（interval 只在 kiosk 時動作）
+    syncKioskButton();
+  };
+  document.getElementById('btnKiosk').onclick = () => {
+    if (document.body.classList.contains('kiosk')) {
+      exitKiosk();
+      if (document.fullscreenElement) document.exitFullscreen?.();
+    } else {
+      document.body.classList.add('kiosk');
+      document.documentElement.requestFullscreen?.().catch(() => {});
+      syncKioskButton();
+    }
+  };
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement) syncKioskButton();
+    else exitKiosk(); // Esc 退出全螢幕：同步按鈕狀態、還原版面、停用輪播
+  });
   document.getElementById('btnSettings').onclick = () => {
     document.getElementById('sOver').value = settings.overMax;
     document.getElementById('sHigh').value = settings.highMin;
@@ -417,18 +519,20 @@ async function init() {
     document.getElementById('settingsDlg').showModal();
   };
   document.getElementById('sSave').onclick = () => {
+    // 設定數值：空值/無效 -> 預設，但 0 是合法值（parseNumberSetting 區分未填與填 0）
+    const num = (id, fb) => parseNumberSetting(document.getElementById(id).value, fb);
     settings = {
-      overMax: Number(document.getElementById('sOver').value) || 100,
-      highMin: Number(document.getElementById('sHigh').value) || 80,
-      underMax: Number(document.getElementById('sUnder').value) || 50,
-      horizonWeeks: Number(document.getElementById('sHorizon').value) || 12,
-      staleDays: Number(document.getElementById('sStale').value) || 14,
+      overMax: num('sOver', 100),
+      highMin: num('sHigh', 80),
+      underMax: num('sUnder', 50),
+      horizonWeeks: num('sHorizon', 12),
+      staleDays: num('sStale', 14),
       today: document.getElementById('sToday').value || '',
       weights: {
-        wP: Number(document.getElementById('sWP').value) || 0.4,
-        wM: Number(document.getElementById('sWM').value) || 0.2,
-        wW: Number(document.getElementById('sWW').value) || 0.2,
-        wC: Number(document.getElementById('sWC').value) || 0.2,
+        wP: num('sWP', 0.4),
+        wM: num('sWM', 0.2),
+        wW: num('sWW', 0.2),
+        wC: num('sWC', 0.2),
       },
     };
     horizon = settings.horizonWeeks;
@@ -458,7 +562,6 @@ async function init() {
     resizeT = setTimeout(render, 150);
   });
   // kiosk auto-rotate
-  let kioskIdx = 0;
   setInterval(() => {
     if (!document.body.classList.contains('kiosk')) return;
     const panels = ['pRag', 'pChal', 'pMile', 'pLoad', 'pPM'];

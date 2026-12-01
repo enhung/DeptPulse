@@ -183,15 +183,33 @@ export function sweepOrphans(ds) {
 
 // Batch merge: fully order-independent. The caller parses every file first;
 // this function then (1) groups incoming rows per PM into complete incoming
-// datasets (details are attributed via the union project map, so a detail
-// file needs no PM column), (2) replaces each touched PM exactly once,
-// (3) resolves cross-PM ProjectID conflicts once (later LastUpdated wins
-// the whole group; deterministic tie-break), (4) runs one orphan sweep.
+// datasets (details are attributed via the union project map, or the
+// optional PM column on Allocation rows for cross-PM conflicts), (2)
+// replaces each touched PM exactly once and REPORTS what that replacement
+// removed (nothing is ever silently deleted), (3) resolves ProjectID
+// contests once — cross-PM or same-PM versions — so the winner's whole
+// group survives and loser-side details are excluded, or, when a detail
+// row cannot be attributed (no PM label, non-claiming file), kept with an
+// explicit warning and de-duplicated per natural key (a member's 60% must
+// never sum into a phantom 120%), (4) runs one orphan sweep.
 // fileResults: [{ name, dataset }]. Returns { dataset, warnings, errors }.
 export function mergeBatch(base, fileResults, opts = {}) {
   const warnings = [];
   void opts;
   const DETAIL_KEYS = ['challenges', 'milestones', 'allocation'];
+  const SHEET_ZH = { challenges: '挑戰', milestones: '里程碑', allocation: '投入' };
+  const NATURAL_KEY = {
+    allocation: (r) => `alloc:${memberKey(r.Member)}`,
+    challenges: (r) => `chal:${String(r.Challenge ?? '').trim().toLowerCase()}`,
+    milestones: (r) => `mile:${String(r.Milestone ?? '').trim().toLowerCase()}|${r.DueDate ?? ''}`,
+  };
+  const NATURAL_DESC = {
+    allocation: (r) => `成員 ${r.Member}`,
+    challenges: (r) => `「${r.Challenge}」`,
+    milestones: (r) => `「${r.Milestone}（${r.DueDate ?? '無日期'}）」`,
+  };
+  const noSrc = (row) => JSON.stringify(row, (k, v) => (k === '_src' ? undefined : v));
+  const srcLabel = (r) => r?._src?.file ?? '未知檔案';
   // 1. Collect incoming claims (project rows carry their PM; source tracked
   // for loser-side detail dropping) and pool all incoming detail rows.
   const claims = [];
@@ -202,26 +220,37 @@ export function mergeBatch(base, fileResults, opts = {}) {
       // src uniquely identifies the file within the batch (see
       // parseFilesBatch): two files may share a name, so the name alone
       // must never decide which side loses a conflict.
-      claims.push({ row: p, pm: p.PM, lu: p.LastUpdated || '', src: p._src?.src ?? ('file:' + fr.name), file: fr.name });
+      claims.push({ row: p, pm: p.PM, lu: p.LastUpdated || '', src: p._src?.src ?? ('file:' + fr.name), file: fr.name, label: p._src?.file ?? fr.name });
     }
     for (const k of DETAIL_KEYS) for (const r of ds[k] || []) incomingDetails[k].push(r);
   }
   const incomingPMs = new Set(claims.map((c) => c.pm));
+  // 1b. Same-named files in one batch: say so (once per name), so an
+  // accidental double-pick is visible and the 第N個檔案 labels make sense.
+  const nameCounts = new Map();
+  for (const fr of fileResults) nameCounts.set(fr.name, (nameCounts.get(fr.name) || 0) + 1);
+  for (const [name, n] of [...nameCounts].filter(([, n]) => n > 1).sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    warnings.push({
+      file: '合併', sheet: '', row: 0, column: '', severity: 'warning',
+      message: `批次中有 ${n} 個同名檔案「${name}」：已依來源分開處理（報告以「第N個檔案」區分），不會互相覆蓋`,
+    });
+  }
   // 2. Winner per ProjectID among base claims (non-replaced PMs only) and
-  // incoming claims. Same-PM duplicates collapse silently (later date wins);
-  // cross-PM duplicates warn and the loser side loses its rows entirely.
+  // incoming claims. Multi-claim ids are contests (cross-PM conflict or
+  // same-PM versions): later date wins, losers lose their rows AND their
+  // own-file details; both cases warn (same-PM versions used to be silent).
   const byId = new Map();
   const addClaim = (id, c) => { if (!byId.has(id)) byId.set(id, []); byId.get(id).push(c); };
   for (const p of base.projects || []) {
     if (incomingPMs.has(p.PM)) continue; // replaced: claim vanishes with the group
-    addClaim(p.ProjectID, { row: p, pm: p.PM, lu: p.LastUpdated || '', src: 'base', file: '' });
+    addClaim(p.ProjectID, { row: p, pm: p.PM, lu: p.LastUpdated || '', src: 'base', file: '', label: '既有資料' });
   }
   for (const c of claims) addClaim(c.row.ProjectID, c);
   const winner = new Map(); // id -> winning claim object
-  const loserSources = new Map(); // id -> Set(src), cross-PM losers only
+  const loserSources = new Map(); // id -> Set(src), every contest's losers
+  const claimSrcsById = new Map(); // id -> Set(all claim srcs)
   // Total order independent of file processing order: later date first, then
   // PM / file / row content. Batch indices are deliberately NOT used here.
-  const noSrc = (row) => JSON.stringify(row, (k, v) => (k === '_src' ? undefined : v));
   const claimOrder = (a, b) => (
     (b.lu < a.lu ? -1 : b.lu > a.lu ? 1 : 0)
     || (a.pm < b.pm ? -1 : a.pm > b.pm ? 1 : 0)
@@ -229,19 +258,52 @@ export function mergeBatch(base, fileResults, opts = {}) {
     || (noSrc(a.row) < noSrc(b.row) ? -1 : 1)
   );
   for (const [id, list] of byId) {
+    claimSrcsById.set(id, new Set(list.map((c) => c.src)));
     const ordered = [...list].sort(claimOrder);
     winner.set(id, ordered[0]);
-    if (new Set(list.map((c) => c.pm)).size > 1) {
-      loserSources.set(id, new Set(ordered.slice(1).map((c) => c.src)));
+    if (list.length < 2) continue;
+    const losers = ordered.slice(1);
+    loserSources.set(id, new Set(losers.map((c) => c.src)));
+    const pmSet = new Set(list.map((c) => c.pm));
+    if (pmSet.size > 1) {
       // Sorted for order-independent messages (same result, any file order).
-      const parties = [...new Set(list.map((c) => c.pm))].sort().join('、');
+      const parties = [...pmSet].sort().join('、');
       const w = ordered[0];
-      const loserPMs = [...new Set(ordered.slice(1).map((c) => c.pm))].sort().join('、');
+      const loserPMs = [...new Set(losers.map((c) => c.pm))].sort().join('、');
       warnings.push({
         file: '合併', sheet: 'Projects', row: 0, column: 'ProjectID', severity: 'warning',
         message: `專案 ${id} 在 ${parties} 間重複，保留更新較新的 ${w.pm}（${w.row.LastUpdated || '無更新日期'}）整組資料（含挑戰/里程碑/投入明細）；捨棄 ${loserPMs} 的同專案列與明細`,
       });
+    } else {
+      const w = ordered[0];
+      const pm = w.pm;
+      const files = [...new Set(ordered.map((c) => c.label || c.file))].sort().join('、');
+      const wLabel = w.label || w.file;
+      warnings.push({
+        file: '合併', sheet: 'Projects', row: 0, column: 'ProjectID', severity: 'warning',
+        message: `專案 ${id} 在 PM ${pm} 的多個檔案間重複（${files}）：視為新舊版本，保留較新的 ${wLabel}（${w.lu || '無更新日期'}）整組資料；較舊檔案對此專案的明細一併捨棄，請確認版本`,
+      });
     }
+  }
+  // 2b. PM-replacement report: base rows removed because their PM was
+  // replaced by this import are listed per PM — never silently deleted.
+  const incomingIdsByPM = new Map(); // pm -> Set(id)
+  for (const c of claims) {
+    if (!incomingIdsByPM.has(c.pm)) incomingIdsByPM.set(c.pm, new Set());
+    incomingIdsByPM.get(c.pm).add(c.row.ProjectID);
+  }
+  const replaceDrops = new Map(); // pm -> { updated:[], removed:[], details:{k:count} }
+  const dropOf = (pm) => {
+    if (!replaceDrops.has(pm)) {
+      replaceDrops.set(pm, { updated: [], removed: [], details: { challenges: 0, milestones: 0, allocation: 0 } });
+    }
+    return replaceDrops.get(pm);
+  };
+  for (const p of base.projects || []) {
+    if (!incomingPMs.has(p.PM)) continue;
+    const d = dropOf(p.PM);
+    const incomingIds = incomingIdsByPM.get(p.PM) ?? new Set();
+    (incomingIds.has(p.ProjectID) ? d.updated : d.removed).push(p.ProjectID);
   }
   // 3. Final projects: base survivors + winning incoming claims.
   const finalProjects = [];
@@ -253,36 +315,127 @@ export function mergeBatch(base, fileResults, opts = {}) {
     if (winner.get(c.row.ProjectID) === c) finalProjects.push(c.row);
   }
   const finalIds = new Set(finalProjects.map((p) => p.ProjectID));
-  // 4. Details: base rows survive only with a base-won project; incoming rows
-  // survive unless their own source lost the conflict for that ID. Unknown
-  // IDs are left for the single sweep below (errors with file/row).
+  // 4. Details: for a contested id (cross-PM conflict or same-PM versions) all
+  // rows claiming a SURVIVING side go into one pool and are de-duplicated per
+  // natural key — the existing winner's rows, rows labeled with the winner
+  // PM, and the winner's own files rank above rows we cannot attribute, so
+  // an unlabeled loser-side row can never double an existing winner row into
+  // a phantom 120% (Margaret R1). The loser side's rows are excluded up
+  // front. Uncontested ids keep the plain append flow. Unknown IDs are left
+  // for the single sweep below (errors with file/row).
   const ds = { projects: finalProjects, challenges: [], milestones: [], allocation: [] };
   const basePmap = projectMap(base);
+  const unattributedNote = new Map(); // id -> Set(label)
+  const noteOf = (id, label) => {
+    if (!unattributedNote.has(id)) unattributedNote.set(id, new Set());
+    unattributedNote.get(id).add(label);
+  };
+  // tiers: 1 = 既有勝方資料, 2 = 標記勝方 PM, 3 = 勝方自己的檔案, 4 = 無法歸屬
+  const descOf = (e) => (e.base ? '既有資料' : `${srcLabel(e.row)} 第${e.row._src?.row ?? '?'}列`);
   for (const k of DETAIL_KEYS) {
     const rows = [];
+    const pool = []; // { row, base, tier } — winner-side rows for contested ids
     for (const r of base[k] || []) {
       const bp = basePmap.get(r.ProjectID);
-      if (bp && incomingPMs.has(bp.PM)) continue; // replaced PM group: dropped
+      if (bp && incomingPMs.has(bp.PM)) { dropOf(bp.PM).details[k]++; continue; } // replaced PM group: dropped, reported above
       const w = winner.get(r.ProjectID);
-      if (!w) rows.push(r); // no surviving project anywhere: sweep reports it
-      else if (w.src === 'base') rows.push(r);
-      // else: lost conflict — whole group already dropped, warning covers it
+      if (!w) { rows.push(r); continue; } // no surviving project anywhere: sweep reports it
+      if (w.src !== 'base') continue; // lost the contest — warning covers it
+      const list = byId.get(r.ProjectID);
+      if (list && list.length > 1) pool.push({ row: r, base: true, tier: 1 }); // 既有勝方資料：與新匯入的同鍵列一起比對
+      else rows.push(r); // uncontested id: keep as-is
     }
     for (const r of incomingDetails[k]) {
       if (!finalIds.has(r.ProjectID)) { rows.push(r); continue; } // sweep reports
+      const list = byId.get(r.ProjectID);
+      if (!list || list.length < 2) { rows.push(r); continue; } // uncontested id: keep
+      const w = winner.get(r.ProjectID);
+      // Allocation 選填 PM 欄：跨 PM 衝突時以標記判定歸屬。
+      if (k === 'allocation' && r.PM) {
+        const parties = new Set(list.map((c) => c.pm));
+        if (parties.size > 1) {
+          if (parties.has(r.PM) && r.PM !== w.pm) continue; // 敗方標記：整組捨棄，衝突警告已載明
+          if (r.PM !== w.pm) {
+            pool.push({ row: r, base: false, tier: 4 });
+            noteOf(r.ProjectID, `${srcLabel(r)}（標記 PM：${r.PM}，不屬於衝突雙方）`);
+            continue;
+          }
+          pool.push({ row: r, base: false, tier: 2 }); // 勝方標記：可歸屬
+          continue;
+        }
+        // 同 PM 新舊版本：標記無法分辨版本，走下方來源判定＋去重。
+      }
       const ls = loserSources.get(r.ProjectID);
-      if (!ls || ls.size === 0) { rows.push(r); continue; }
-      // Loser judgment by unique source id, never by bare file name.
       const sk = r._src?.src ?? (r._src?.file ? 'file:' + r._src.file : null);
-      if (!sk || !ls.has(sk)) rows.push(r); // winner side (or sourceless): keep
-      // else: loser side's own detail rows are dropped silently here —
-      // the conflict warning above already names the discarded side.
+      if (ls && sk && ls.has(sk)) continue; // loser side's own details: dropped, contest warning covers it
+      const srcs = claimSrcsById.get(r.ProjectID);
+      if (srcs && srcs.size > 1 && (!sk || !srcs.has(sk))) {
+        pool.push({ row: r, base: false, tier: 4 }); // 無法歸屬：去重後至多保留一筆，報告點名
+        noteOf(r.ProjectID, srcLabel(r));
+        continue;
+      }
+      pool.push({ row: r, base: false, tier: 3 }); // winner side (its own file claimed the id)
+    }
+    if (pool.length > 0) {
+      const groups = new Map(); // pid::naturalKey -> pool entries
+      for (const e of pool) {
+        const key = `${e.row.ProjectID}::${NATURAL_KEY[k](e.row)}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(e);
+      }
+      for (const [, g] of [...groups].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+        // Deterministic pick: confirmable-winner rows first (tier), then
+        // display label, then content — never batch order.
+        const sorted = [...g].sort((a, b) =>
+          (a.tier - b.tier)
+          || srcLabel(a.row).localeCompare(srcLabel(b.row))
+          || noSrc(a.row).localeCompare(noSrc(b.row)));
+        const kept = sorted[0];
+        rows.push(kept.row);
+        if (g.length > 1) {
+          const others = sorted.slice(1).map(descOf).sort().join('、');
+          warnings.push({
+            file: '合併', sheet: k === 'allocation' ? 'Allocation' : k === 'challenges' ? 'Challenges' : 'Milestones',
+            row: kept.row._src?.row ?? 0, column: '', severity: 'warning',
+            message: `專案 ${kept.row.ProjectID} 的${SHEET_ZH[k]}${NATURAL_DESC[k](kept.row)}重複：已保留 1 筆（${descOf(kept)}），捨棄 ${others}；此專案同時有新舊版本/多方重複定義，請確認保留的版本正確`,
+          });
+        }
+      }
     }
     ds[k] = rows;
+  }
+  // 4b. One note per contested id that saw rows we could not attribute (no
+  // PM label + non-claiming file, or a PM label outside the contest): they
+  // were de-duplicated against the winner side (kept at most one per key,
+  // dropped when a confirmable-winner row wins) — the report names every
+  // such file so the user can verify the outcome.
+  for (const [id, files] of [...unattributedNote].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const list = [...files].sort().join('、');
+    const w = winner.get(id);
+    const pmSet = new Set(byId.get(id).map((c) => c.pm));
+    const msg = pmSet.size > 1
+      ? `專案 ${id} 在多方間重複（保留 ${w.pm} 的整組資料）。以下明細無法自動判定歸屬（未隨附專案表且無 PM 標記，或 PM 標記不屬於衝突雙方），已與勝方資料去重、至多保留一筆：${list}。請確認屬於勝方 ${w.pm}；若屬於敗方請從檔案移除後重新匯入`
+      : `專案 ${id} 在 PM ${w.pm} 的多個檔案間有新舊版本（保留較新的 ${w.label || w.file}）。以下未隨附專案表的明細檔也引用了 ${id}，已去除重複、至多保留一筆：${list}。若屬於較舊版本請移除後重新匯入`;
+    warnings.push({ file: '合併', sheet: '', row: 0, column: '', severity: 'warning', message: msg });
+  }
+  // 2c. Replacement summaries (after details counting): per replaced PM.
+  for (const [pm, d] of [...replaceDrops].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const droppedDetails = d.details.challenges + d.details.milestones + d.details.allocation;
+    if (d.updated.length === 0 && d.removed.length === 0 && droppedDetails === 0) continue;
+    const parts = [];
+    if (d.updated.length) parts.push(`更新 ${d.updated.length} 筆（${d.updated.slice(0, 10).join('、')}${d.updated.length > 10 ? '…' : ''}）`);
+    if (d.removed.length) parts.push(`移除 ${d.removed.length} 筆未再出現的專案（${d.removed.slice(0, 10).join('、')}${d.removed.length > 10 ? '…' : ''}）`);
+    if (droppedDetails) parts.push(`移除其明細 ${droppedDetails} 筆（挑戰 ${d.details.challenges}、里程碑 ${d.details.milestones}、投入 ${d.details.allocation}）`);
+    warnings.push({
+      file: '合併', sheet: 'Projects', row: 0, column: 'PM', severity: 'warning',
+      message: `已取代 PM ${pm} 的既有資料：${parts.join('，')}。若非刻意取代，請還原檔案後重新匯入`,
+    });
   }
   pushMemberWarnings(ds, warnings);
   // 5. One orphan sweep over the final set.
   const errors = sweepOrphans(ds);
+  // Order-independent warning list (identical output for any file order).
+  warnings.sort((a, b) => (a.message < b.message ? -1 : a.message > b.message ? 1 : 0));
   return { dataset: ds, warnings, errors };
 }
 
