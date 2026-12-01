@@ -33,7 +33,7 @@ Department health dashboard for a department head managing several PMs: project 
 ## 匯入 / 合併 / 清除
 
 - 一次匯入多檔（`.xlsx` `.xls` `.csv`）；CSV 以標題列判斷表格類型，**關聯驗證與 xlsx 相同**：Challenges / Milestones / Allocation 的 `ProjectID` 必須存在（同批匯入的 Projects CSV 也算）；未知編號的列會進錯誤報告並略過，不會污染負載統計（不會出現幽靈成員）。
-- **逐檔隔離與整批失敗**：單一損壞或無法解析的檔案只讓該檔失敗（報告列出檔名與原因），其他檔案照常匯入；報告頂端有逐檔彙總（成功檔案的筆數、失敗檔案的原因）。**若整批沒有任何檔案解析成功，不會變更任何資料**（既有資料、更新時間與快取都保留，報告顯示「未變更」）。勾選「全部取代」時，**僅以解析成功的檔案**取代既有資料，失敗檔不納入取代範圍並在報告說明。
+- **逐檔隔離與整批失敗**：單一損壞或無法解析的檔案只讓該檔失敗（報告列出檔名與原因），其他檔案照常匯入；報告頂端有逐檔彙總（成功檔案的筆數、失敗檔案的原因）。**若整批沒有任何檔案解析成功，不會變更任何資料**（既有資料、更新時間與快取都保留，報告顯示「未變更」）。**「有效」以資料判斷，不是只看檔案能不能開**：勾選「全部取代」但整批沒有任何有效專案列時，同樣不執行取代（報告說明「沒有有效的專案資料，未變更」）；一般合併下整批沒有任何有效資料列時也是未變更——沒有有效專案列就不會有任何 PM 被取代成空的，只有明細的檔照現有規則附加到既有專案。勾選「全部取代」時**僅以解析成功的檔案**取代既有資料，失敗檔不納入取代範圍並在報告說明；**取代會讓專案數減少超過一半時，會先跳出確認**，取消即完全未變更。
 - CSV 解碼：UTF-8（含/不含 BOM）直接正確讀取；非 UTF-8 會改用 **Big5** 解碼並在報告中以 info 提示，建議另存為 UTF-8（含 BOM）後重新匯入。
 - **依 PM 合併（與順序無關）**：整批檔案先全部解析（每檔配唯一來源 ID，同名檔以「第 N 個檔案」區分並顯示於報告——同名檔案不會互相覆蓋，也會提示同名），再依 PM 分組——每個被觸及的 PM 只做一次完整替換（專案＋其挑戰/里程碑/投入），**報告會逐 PM 列出取代了什麼**（更新幾筆、移除幾筆未再出現的專案與其明細），接著全域處理一次跨 PM 衝突、最後統一跑一次孤兒清理；同一批檔案無論什麼順序結果都相同（決勝只看日期/PM/檔名/內容，不看處理順序）。**沒有任何靜默刪除**：捨棄的每一列都會出現在匯入報告。
 - 跨檔同 `ProjectID` 不同 PM 時，取 `LastUpdated` 較新者**整組勝出**（專案列＋該專案的挑戰/里程碑/投入明細），落敗方的同專案列與明細整組捨棄並警告（避免兩份 60% 加成 phantom 120%）。
@@ -64,8 +64,8 @@ Health = round(0.4×Project + 0.2×Milestone + 0.2×Workload + 0.2×Challenge)
 ```bash
 npm ci
 npm run dev     # 開發伺服器
-npm test        # Vitest（78 tests：core / regression / import-integrity / templates）
-npm run test:e2e  # Playwright 1920x1080（13 tests；先 build，用 preview server；截圖存 docs/screenshots/）
+npm test        # Vitest（82 tests：core / regression / import-integrity / templates）
+npm run test:e2e  # Playwright 1920x1080（22 tests；先 build，用 preview server；截圖存 docs/screenshots/）
 npm run build   # Vite build + 範本產生 → dist/
 ```
 

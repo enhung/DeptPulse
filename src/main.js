@@ -349,20 +349,45 @@ async function handleFiles(files) {
   }));
   const successCount = fileSummaries.filter((f) => !f.failed).length;
   const failedCount = fileSummaries.length - successCount;
+  // Margaret R3：成功與否看「是否產生有效資料」，不是只看檔案能不能開。
+  const validProjects = parsed.reduce((n, r, i) => n + (fileSummaries[i].failed ? 0 : r.dataset.projects.length), 0);
+  const validDetails = parsed.reduce((n, r, i) => n + (fileSummaries[i].failed ? 0 : r.dataset.challenges.length + r.dataset.milestones.length + r.dataset.allocation.length), 0);
   const names = entries.map((e) => e.name);
   const allIssues = [];
   for (let i = 0; i < parsed.length; i++) allIssues.push(...parsed[i].issues);
-  // Margaret R2：整批沒有任何檔案解析成功時，保留既有資料與更新資訊、
-  // 不寫入快取（含「全部取代」——不得用空資料集清掉既有資料），報告說明未變更。
+  // 整批沒有任何檔案解析成功：保留既有資料與更新資訊、不寫入快取。
   if (successCount === 0) {
     lastIssues = allIssues;
-    renderReport(allIssues, fileSummaries, { unchanged: true });
+    renderReport(allIssues, fileSummaries, { outcome: 'all-failed' });
+    return;
+  }
+  // 全部取代但沒有任何有效專案列：不執行取代（不得用空資料清掉既有資料）。
+  if (replaceAll && validProjects === 0) {
+    lastIssues = allIssues;
+    renderReport(allIssues, fileSummaries, { outcome: 'no-valid-projects' });
+    return;
+  }
+  // 一般合併但整批沒有任何有效資料列：未變更（既有 PM 資料不可能被清空：
+  // 無有效專案列就不會產生 PM 取代；只有明細的檔照現有規則歸屬、不受影響）。
+  if (!replaceAll && validProjects === 0 && validDetails === 0) {
+    lastIssues = allIssues;
+    renderReport(allIssues, fileSummaries, { outcome: 'no-valid-data' });
     return;
   }
   // One batch merge: per-PM groups, one conflict pass, one orphan sweep —
   // the result does not depend on file order (see mergeBatch).「全部取代」
   // 只用解析成功的檔案（失敗檔的資料集為空、不會納入取代範圍）。
+  const baseProjectCount = dataset.projects.length;
   const m = mergeBatch(replaceAll ? emptyDataset() : dataset, parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })));
+  // 加分防護（Margaret R3）：全部取代會讓專案數大幅減少（超過一半）時先確認。
+  if (replaceAll && baseProjectCount > 0 && m.dataset.projects.length < baseProjectCount / 2) {
+    const ok = confirm(`全部取代後專案數將從 ${baseProjectCount} 變為 ${m.dataset.projects.length}，確定要繼續？`);
+    if (!ok) {
+      lastIssues = allIssues;
+      renderReport(allIssues, fileSummaries, { outcome: 'cancelled' });
+      return;
+    }
+  }
   const merged = m.dataset;
   allIssues.push(...m.warnings, ...m.errors);
   dataset = merged;
@@ -370,7 +395,7 @@ async function handleFiles(files) {
   if (replaceAll) meta.files = names;
   lastIssues = allIssues;
   persist();
-  renderReport(allIssues, fileSummaries, { replaceAll, successCount, failedCount });
+  renderReport(allIssues, fileSummaries, { outcome: 'ok', replaceAll, successCount, failedCount });
   render();
 }
 
@@ -380,15 +405,21 @@ function renderReport(issues, fileSummaries = [], ctx = {}) {
   body.innerHTML = '';
   const errs = issues.filter((i) => i.severity === 'error').length;
   const warns = issues.filter((i) => i.severity === 'warning').length;
-  sec.hidden = issues.length === 0;
+  // 未變更的情境（all-failed / no-valid-projects / no-valid-data / cancelled）
+  // 即使沒有 issues 也要顯示說明；正常匯入（ok）沒有 issues 時才隱藏。
+  const outcomeLines = {
+    'all-failed': '整批沒有任何檔案解析成功：全部已跳過，未變更任何資料（既有資料與更新時間保留）。',
+    'no-valid-projects': '本次匯入沒有任何有效的專案資料，未執行全部取代：未變更任何資料（既有資料與更新時間保留）。',
+    'no-valid-data': '本次匯入沒有任何有效資料列，未變更任何資料（既有資料與更新時間保留）。',
+    cancelled: '已取消全部取代：未變更任何資料（本次選的檔案未匯入）。',
+  };
+  const outcome = outcomeLines[ctx.outcome] ? ctx.outcome : 'ok';
+  sec.hidden = issues.length === 0 && outcome === 'ok';
   const sum = el('div', `共 ${issues.length} 項：錯誤 ${errs}（該列略過）、警告 ${warns}（保留該列）。有效專案 ${dataset.projects.length} 筆。`);
   body.appendChild(sum);
-  if (ctx.unchanged) {
-    const d = el('div', '整批沒有任何檔案解析成功：全部已跳過，未變更任何資料（既有資料與更新時間保留）。', 'fileFail');
-    body.appendChild(d);
-  } else if (ctx.replaceAll && ctx.failedCount > 0) {
-    const d = el('div', `全部取代：僅以解析成功的 ${ctx.successCount} 個檔案取代既有資料（失敗 ${ctx.failedCount} 個檔案已跳過、不納入取代範圍）。`, 'fileOk');
-    body.appendChild(d);
+  if (outcome !== 'ok') body.appendChild(el('div', outcomeLines[outcome], 'fileFail'));
+  if (outcome === 'ok' && ctx.replaceAll && ctx.failedCount > 0) {
+    body.appendChild(el('div', `全部取代：僅以解析成功的 ${ctx.successCount} 個檔案取代既有資料（失敗 ${ctx.failedCount} 個檔案已跳過、不納入取代範圍）。`));
   }
   // 逐檔彙總：哪些檔案成功、哪些失敗、原因（損壞檔只影響自己）
   if (fileSummaries.length > 1 || fileSummaries.some((f) => f.failed)) {

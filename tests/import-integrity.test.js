@@ -497,6 +497,78 @@ describe('驗收 2d：既有勝方的明細不被未標 PM 的列加成', () => 
   });
 });
 
+// --- 驗收 8b（Margaret R3）：沒有有效專案資料時不可取代清空 ---
+describe('驗收 8b：檔案讀得開但沒有效資料，不得清空既有', () => {
+  const mkBase = () => ({
+    projects: [
+      { ProjectID: 'P1', ProjectName: '一', PM: 'Amy', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-20' },
+      { ProjectID: 'P2', ProjectName: '二', PM: 'Bob', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-20' },
+    ],
+    challenges: [], milestones: [],
+    allocation: [{ Member: 'Alice', Role: '', ProjectID: 'P1', Allocation: 60, Capacity: 100 }],
+  });
+  const baseIds = (ds) => ds.projects.map((p) => p.ProjectID).sort();
+  // 缺少 Projects 工作表的 XLSX（只有 Allocation 表頭＋一筆有效明細）
+  const mkXlsxNoProjects = () => {
+    const wb = XLSX.utils.book_new();
+    wb.Sheets['Allocation'] = XLSX.utils.aoa_to_sheet([
+      ['Member', 'Role', 'ProjectID', 'Allocation'],
+      ['Tony', '', 'P2', 30],
+    ]);
+    wb.SheetNames.push('Allocation');
+    return new Uint8Array(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+  };
+  const four = () => ([
+    { name: 'no-projects.xlsx', buffer: mkXlsxNoProjects() },
+    { name: 'invalid-projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP9,壞列,Amy,blue\n') },
+    { name: 'header-only.csv', buffer: enc('ProjectID,ProjectName,PM,Status\n') },
+    { name: 'detail-only.csv', buffer: enc('Member,Role,ProjectID,Allocation\nTony,,P2,30\n') },
+  ]);
+
+  it('解析層事實：都不是 failed，但有效專案列均為 0；各有一條以上錯誤或 0 列', () => {
+    for (const f of four()) {
+      const parsed = parseFilesBatch([f], { today: TODAY, existingProjectIds: ['P1', 'P2'] });
+      expect(parsed[0].failed, `${f.name} 不應判定為硬失敗`).toBeFalsy();
+      expect(parsed[0].dataset.projects, `${f.name} 不應有有效專案列`).toHaveLength(0);
+    }
+    const invalid = parseFilesBatch([four()[1]], { today: TODAY, existingProjectIds: [] })[0];
+    expect(invalid.issues.some((i) => i.severity === 'error' && /燈號/.test(i.message))).toBe(true);
+    const noSheet = parseFilesBatch([four()[0]], { today: TODAY, existingProjectIds: [] })[0];
+    expect(noSheet.issues.some((i) => i.severity === 'error' && /缺少必要工作表：Projects/.test(i.message))).toBe(true);
+  });
+
+  it('一般合併：四種輸入都不會動既有專案（不會把任何 PM 取代成空的）', () => {
+    for (const f of four()) {
+      const base = mkBase();
+      const { m } = runBatch([f], base);
+      expect(baseIds(m.dataset), `${f.name}：既有專案原封不動`).toEqual(['P1', 'P2']);
+      expect(m.dataset.allocation.some((a) => a.Member === 'Alice' && a.Allocation === 60)).toBe(true);
+      expect(m.warnings.some((w) => /已取代 PM/.test(w.message))).toBe(false); // 沒有任何 PM 被取代
+    }
+  });
+
+  it('只有明細的輸入照現有規則歸屬：附加到既有專案、不清空', () => {
+    const base = mkBase();
+    const { m } = runBatch([four()[3]], base);
+    expect(m.dataset.projects).toHaveLength(2);
+    const tony = m.dataset.allocation.find((a) => a.Member === 'Tony');
+    expect(tony).toBeTruthy(); // 明細正常附加
+    expect(tony.ProjectID).toBe('P2');
+    expect(m.dataset.allocation.some((a) => a.Member === 'Alice')).toBe(true); // 既有明細保留
+    expect(m.errors).toHaveLength(0);
+  });
+
+  it('混合批次：A 的有效檔＋B 的全無效檔，B 的既有資料不受影響', () => {
+    const base = mkBase(); // Amy: P1, Bob: P2
+    const { m } = runBatch([
+      { name: 'amy-new.csv', buffer: enc('ProjectID,ProjectName,PM,Status,LastUpdated\nP1,一新,Amy,G,2026-11-25\n') },
+      { name: 'bob-invalid.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP2B,壞列,Bob,blue\n') },
+    ], base);
+    expect(baseIds(m.dataset)).toEqual(['P1', 'P2']); // Bob 的 P2 保留，不會被空的取代
+    expect(m.dataset.projects.find((p) => p.ProjectID === 'P1').LastUpdated).toBe('2026-11-25'); // Amy 正常更新
+  });
+});
+
 // --- 驗收 8：單一損壞 xlsx 逐檔隔離 ---
 describe('驗收 8：損壞檔只讓該檔失敗', () => {
   const good = { name: 'projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP1,專案一,A,G\n') };
@@ -525,3 +597,4 @@ describe('驗收 8：損壞檔只讓該檔失敗', () => {
     }
   });
 });
+
