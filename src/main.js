@@ -421,14 +421,19 @@ function renderReport(issues, fileSummaries = [], ctx = {}) {
   if (outcome === 'ok' && ctx.replaceAll && ctx.failedCount > 0) {
     body.appendChild(el('div', `全部取代：僅以解析成功的 ${ctx.successCount} 個檔案取代既有資料（失敗 ${ctx.failedCount} 個檔案已跳過、不納入取代範圍）。`));
   }
-  // 逐檔彙總：哪些檔案成功、哪些失敗、原因（損壞檔只影響自己）
+  // 逐檔彙總：哪些檔案成功、哪些失敗、原因（損壞檔只影響自己）。
+  // 未變更的情境（all-failed / no-valid-projects / no-valid-data / cancelled）
+  // 逐檔文字與總結一致：檔案讀得開也只說「已解析，未套用」，不寫「已匯入」。
   if (fileSummaries.length > 1 || fileSummaries.some((f) => f.failed)) {
     const box = el('div', null, 'fileSummary');
+    const unchanged = outcome !== 'ok';
     for (const f of fileSummaries) {
       const line = f.failed
         ? `✘ ${f.name}：失敗（${f.reason}）— 已跳過，其他檔案不受影響`
-        : `✔ ${f.name}：已匯入（專案 ${f.counts.projects}、挑戰 ${f.counts.challenges}、里程碑 ${f.counts.milestones}、投入 ${f.counts.allocation}${f.rowErrors ? `；錯誤列 ${f.rowErrors} 已略過` : ''}）`;
-      box.appendChild(el('div', line, f.failed ? 'fileFail' : 'fileOk'));
+        : unchanged
+          ? `✔ ${f.name}：已解析，未套用`
+          : `✔ ${f.name}：已匯入（專案 ${f.counts.projects}、挑戰 ${f.counts.challenges}、里程碑 ${f.counts.milestones}、投入 ${f.counts.allocation}${f.rowErrors ? `；錯誤列 ${f.rowErrors} 已略過` : ''}）`;
+      box.appendChild(el('div', line, f.failed ? 'fileFail' : unchanged ? null : 'fileOk'));
     }
     body.appendChild(box);
   }
