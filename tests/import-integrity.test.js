@@ -438,6 +438,65 @@ describe('驗收 2c：Allocation PM 欄自動歸屬', () => {
   });
 });
 
+// --- 驗收 2d（Margaret R1）：既有勝方＋新匯入較舊的敗方＋未標 PM 的明細 ---
+describe('驗收 2d：既有勝方的明細不被未標 PM 的列加成', () => {
+  // 第一批匯入 A 的 X（較新）＋Alice 60%，形成既有資料
+  const buildBase = () => {
+    const { m } = runBatch([
+      { name: 'a-projects.csv', buffer: projCsv('A', '2026-11-20', 'X') },
+      { name: 'a-allocation.csv', buffer: allocCsv('Alice', 'X', 60) },
+    ]);
+    expect(m.dataset.projects.map((p) => p.PM)).toEqual(['A']);
+    return m.dataset;
+  };
+  // 第二批：B 較舊的同 ID 專案＋未標 PM 的 Alice 60%
+  const mkBatch = () => ([
+    { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-01', 'X') },
+    { name: 'b-allocation.csv', buffer: allocCsv('Alice', 'X', 60) },
+  ]);
+
+  it('三種順序：勝方仍是 A、Alice 只有 60%（不是 120%）、報告如實列出保留與捨棄', () => {
+    const orders = [
+      [0, 1, 2],           // 專案表在前，ctrl 在後
+      [1, 0, 2],           // 明細在前
+      [2, 0, 1],           // 無關檔案穿插在前
+    ];
+    for (const ord of orders) {
+      const base = buildBase();
+      const files = [...mkBatch(), { name: 'ctrl.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nCTRL,無關,C,G\n') }];
+      const { m } = runBatch(ord.map((i) => files[i]), base);
+      expect(m.dataset.projects.map((p) => p.PM).sort()).toEqual(['A', 'C']); // A 仍是 X 的勝方
+      expect(m.dataset.allocation).toHaveLength(1);
+      expect(m.dataset.allocation[0].Member).toBe('Alice');
+      expect(m.dataset.allocation[0].Allocation).toBe(60);
+      expect(memberLoads(m.dataset, {}).find((l) => l.member === 'Alice').utilization).toBe(60); // 不會 120%
+      const dup = m.warnings.find((w) => /Alice.*重複/.test(w.message));
+      expect(dup).toBeTruthy();
+      expect(dup.message).toContain('已保留 1 筆（既有資料）'); // 保留的是既有勝方資料
+      expect(dup.message).toContain('捨棄 b-allocation.csv 第2列'); // 捨棄具名
+      expect(m.warnings.some((w) => /X.*保留更新較新的 A/.test(w.message))).toBe(true);
+      // 提示文字與實際結果一致：無法歸屬的列「已與勝方資料去重」
+      const note = m.warnings.find((w) => /無法自動判定歸屬/.test(w.message));
+      expect(note).toBeTruthy();
+      expect(note.message).toContain('b-allocation.csv');
+      expect(note.message).toContain('去重');
+    }
+  });
+
+  it('既有勝方 vs 標記勝方 PM 的同鍵列：保留既有資料，捨棄新列並警告', () => {
+    const base = buildBase();
+    const { m } = runBatch([
+      { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-01', 'X') },
+      { name: 'b-allocation.csv', buffer: enc('Member,Role,PM,ProjectID,Allocation\nAlice,,A,X,50\n') },
+    ], base);
+    expect(m.dataset.allocation).toHaveLength(1);
+    expect(m.dataset.allocation[0].Allocation).toBe(60); // 既有勝方資料優先
+    const dup = m.warnings.find((w) => /Alice.*重複/.test(w.message));
+    expect(dup.message).toContain('已保留 1 筆（既有資料）');
+    expect(dup.message).toContain('捨棄 b-allocation.csv 第2列');
+  });
+});
+
 // --- 驗收 8：單一損壞 xlsx 逐檔隔離 ---
 describe('驗收 8：損壞檔只讓該檔失敗', () => {
   const good = { name: 'projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP1,專案一,A,G\n') };

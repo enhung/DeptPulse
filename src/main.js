@@ -347,11 +347,21 @@ async function handleFiles(files) {
     },
     rowErrors: r.issues.filter((x) => x.severity === 'error').length,
   }));
+  const successCount = fileSummaries.filter((f) => !f.failed).length;
+  const failedCount = fileSummaries.length - successCount;
   const names = entries.map((e) => e.name);
   const allIssues = [];
   for (let i = 0; i < parsed.length; i++) allIssues.push(...parsed[i].issues);
+  // Margaret R2：整批沒有任何檔案解析成功時，保留既有資料與更新資訊、
+  // 不寫入快取（含「全部取代」——不得用空資料集清掉既有資料），報告說明未變更。
+  if (successCount === 0) {
+    lastIssues = allIssues;
+    renderReport(allIssues, fileSummaries, { unchanged: true });
+    return;
+  }
   // One batch merge: per-PM groups, one conflict pass, one orphan sweep —
-  // the result does not depend on file order (see mergeBatch).
+  // the result does not depend on file order (see mergeBatch).「全部取代」
+  // 只用解析成功的檔案（失敗檔的資料集為空、不會納入取代範圍）。
   const m = mergeBatch(replaceAll ? emptyDataset() : dataset, parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })));
   const merged = m.dataset;
   allIssues.push(...m.warnings, ...m.errors);
@@ -360,11 +370,11 @@ async function handleFiles(files) {
   if (replaceAll) meta.files = names;
   lastIssues = allIssues;
   persist();
-  renderReport(allIssues, fileSummaries);
+  renderReport(allIssues, fileSummaries, { replaceAll, successCount, failedCount });
   render();
 }
 
-function renderReport(issues, fileSummaries = []) {
+function renderReport(issues, fileSummaries = [], ctx = {}) {
   const sec = document.getElementById('report');
   const body = document.getElementById('reportBody');
   body.innerHTML = '';
@@ -373,6 +383,13 @@ function renderReport(issues, fileSummaries = []) {
   sec.hidden = issues.length === 0;
   const sum = el('div', `共 ${issues.length} 項：錯誤 ${errs}（該列略過）、警告 ${warns}（保留該列）。有效專案 ${dataset.projects.length} 筆。`);
   body.appendChild(sum);
+  if (ctx.unchanged) {
+    const d = el('div', '整批沒有任何檔案解析成功：全部已跳過，未變更任何資料（既有資料與更新時間保留）。', 'fileFail');
+    body.appendChild(d);
+  } else if (ctx.replaceAll && ctx.failedCount > 0) {
+    const d = el('div', `全部取代：僅以解析成功的 ${ctx.successCount} 個檔案取代既有資料（失敗 ${ctx.failedCount} 個檔案已跳過、不納入取代範圍）。`, 'fileOk');
+    body.appendChild(d);
+  }
   // 逐檔彙總：哪些檔案成功、哪些失敗、原因（損壞檔只影響自己）
   if (fileSummaries.length > 1 || fileSummaries.some((f) => f.failed)) {
     const box = el('div', null, 'fileSummary');
