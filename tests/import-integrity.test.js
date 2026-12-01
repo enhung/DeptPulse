@@ -1,0 +1,336 @@
+// 匯入完整性回歸（fix/import-integrity）：Jensen 驗收清單的逐項證明測試。
+// 第 1、4 項在 main 上已修好（無法重現缺陷）——這裡用測試鎖定行為；
+// 其餘各項對應本 PR 的修正，每個 describe 對照一個驗收項目。
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import * as XLSX from 'xlsx';
+import { parseFilesBatch, parseCsvBytes, parseFileBuffer } from '../src/core/parse.js';
+import { mergeBatch, emptyDataset } from '../src/core/merge.js';
+import { memberLoads, healthScore } from '../src/core/metrics.js';
+import { parsePercentCell, parseNumberSetting } from '../src/core/schema.js';
+
+const TODAY = '2026-11-30';
+const enc = (s) => new Uint8Array(Buffer.from(s, 'utf8'));
+const projCsv = (pm, lu, pid, name = '專案') =>
+  enc(`ProjectID,ProjectName,PM,Status,LastUpdated\n${pid},${name},${pm},G,${lu}\n`);
+const allocCsv = (member, pid, pct) =>
+  enc(`Member,Role,ProjectID,Allocation\n${member},,${pid},${pct}\n`);
+const runBatch = (entries, base = emptyDataset()) => {
+  const parsed = parseFilesBatch(entries, { today: TODAY, existingProjectIds: base.projects.map((p) => p.ProjectID) });
+  const m = mergeBatch(base, parsed.map((r, i) => ({ name: entries[i].name, dataset: r.dataset })));
+  return { m, parsed };
+};
+function* permutations(arr, prefix = []) {
+  if (!arr.length) yield prefix;
+  for (let i = 0; i < arr.length; i++) {
+    yield* permutations([...arr.slice(0, i), ...arr.slice(i + 1)], [...prefix, arr[i]]);
+  }
+}
+
+// --- 驗收 1：四個 CSV 一起匯入（projects 排最後，並測所有順序） ---
+// 在 main 上已無法重現「明細被靜默刪除」；本測試用實際樣本檔鎖定該行為。
+describe('驗收 1：四個樣本 CSV、全部 24 種順序', () => {
+  const names = ['allocation.csv', 'challenges.csv', 'milestones.csv', 'projects.csv'];
+  const bufs = Object.fromEntries(names.map((n) => [
+    n, new Uint8Array(readFileSync(new URL(`../public/samples/${n}`, import.meta.url))),
+  ]));
+  const canon = (r) => JSON.stringify({
+    p: r.m.dataset.projects.map((p) => [p.ProjectID, p.PM]).sort(),
+    a: r.m.dataset.allocation.map((x) => [x.Member, x.ProjectID, x.Allocation]).sort(),
+    c: r.m.dataset.challenges.map((x) => [x.Challenge, x.ProjectID]).sort(),
+    ms: r.m.dataset.milestones.map((x) => [x.Milestone, x.ProjectID]).sort(),
+    w: r.m.warnings.map((x) => x.message).sort(),
+    e: r.m.errors.map((x) => x.message).sort(),
+    pi: r.parsed.flatMap((x) => x.issues).map((x) => x.message).sort(),
+  });
+  const run = (order) => runBatch(order.map((n) => ({ name: n, buffer: bufs[n] })));
+
+  it('所有排列順序結果完全一致（含 projects.csv 排最後）', () => {
+    const results = [];
+    let count = 0;
+    for (const perm of permutations(names)) {
+      count++;
+      results.push(canon(run(perm)));
+    }
+    expect(count).toBe(24);
+    expect(new Set(results).size).toBe(1);
+  });
+
+  it('明細筆數符合預期、零靜默刪除（無警告無錯誤）', () => {
+    const { m, parsed } = run([...names.slice(0, 3), 'projects.csv']); // projects 排最後
+    expect(m.dataset.projects).toHaveLength(14);
+    expect(m.dataset.allocation).toHaveLength(20);
+    expect(m.dataset.challenges).toHaveLength(7);
+    expect(m.dataset.milestones).toHaveLength(18);
+    expect(m.warnings).toHaveLength(0);
+    expect(m.errors).toHaveLength(0);
+    expect(parsed.flatMap((r) => r.issues).filter((i) => i.severity === 'error')).toHaveLength(0);
+  });
+});
+
+// --- 驗收 2：衝突 ProjectID 只保留勝方整組，60% 不變 120% ---
+describe('驗收 2：衝突 ProjectID 的明細歸屬', () => {
+  const mkXlsx = (pm, lu, member) => {
+    const wb = XLSX.utils.book_new();
+    wb.Sheets['Projects'] = XLSX.utils.aoa_to_sheet([
+      ['ProjectID', 'ProjectName', 'PM', 'Status', 'LastUpdated'],
+      ['PX', '叉', pm, 'G', lu],
+    ]);
+    wb.SheetNames.push('Projects');
+    wb.Sheets['Allocation'] = XLSX.utils.aoa_to_sheet([
+      ['Member', 'Role', 'ProjectID', 'Allocation'],
+      [member, '', 'PX', 60],
+    ]);
+    wb.SheetNames.push('Allocation');
+    return new Uint8Array(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+  };
+
+  it('自含式活頁簿（同一檔案）：只保留勝方專案與勝方明細，60% 維持 60%', () => {
+    for (const order of [[0, 1], [1, 0]]) {
+      const files = [
+        { name: 'DeptPulse.xlsx', buffer: mkXlsx('A', '2026-11-01', 'M1') },
+        { name: 'DeptPulse.xlsx', buffer: mkXlsx('B', '2026-11-05', 'M2') },
+      ];
+      const { m } = runBatch(order.map((i) => files[i]));
+      expect(m.dataset.projects.map((p) => p.PM)).toEqual(['B']);
+      expect(m.dataset.allocation.map((a) => a.Member)).toEqual(['M2']);
+      expect(m.dataset.allocation.map((a) => a.Allocation)).toEqual([60]);
+      expect(memberLoads(m.dataset, {}).find((l) => l.member === 'M2').utilization).toBe(60);
+    }
+  });
+
+  it('同 PM 新舊版 + 分離明細檔：同一成員 60% 不被加成 120%', () => {
+    for (const order of [[0, 1], [1, 0]]) {
+      const sets = [
+        [
+          { name: 'old-projects.csv', buffer: projCsv('Amy', '2026-11-01', 'P1') },
+          { name: 'old-allocation.csv', buffer: allocCsv('小明', 'P1', 60) },
+        ],
+        [
+          { name: 'new-projects.csv', buffer: projCsv('Amy', '2026-11-25', 'P1') },
+          { name: 'new-allocation.csv', buffer: allocCsv('小明', 'P1', 60) },
+        ],
+      ];
+      const { m } = runBatch(order.flatMap((i) => sets[i]));
+      expect(m.dataset.projects).toHaveLength(1); // ProjectID 去重
+      expect(m.dataset.projects[0].LastUpdated).toBe('2026-11-25'); // 新版勝出
+      expect(m.dataset.allocation).toHaveLength(1); // 明細去重：不會 60+60
+      expect(m.dataset.allocation[0].Allocation).toBe(60);
+      expect(memberLoads(m.dataset, {}).find((l) => l.member === '小明').utilization).toBe(60);
+    }
+  });
+
+  it('跨 PM + 分離明細檔（同成員兩邊都有）：去重為一筆 60%，並警告無法自動判定歸屬', () => {
+    const files = [
+      { name: 'a-projects.csv', buffer: projCsv('A', '2026-11-01', 'PX') },
+      { name: 'a-allocation.csv', buffer: allocCsv('小明', 'PX', 60) },
+      { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-05', 'PX') },
+      { name: 'b-allocation.csv', buffer: allocCsv('小明', 'PX', 60) },
+    ];
+    for (const order of [files, [files[2], files[3], files[0], files[1]]]) {
+      const { m } = runBatch(order);
+      expect(m.dataset.projects.map((p) => p.PM)).toEqual(['B']); // 勝方專案
+      expect(m.dataset.allocation).toHaveLength(1); // 同成員去重
+      expect(m.dataset.allocation[0].Allocation).toBe(60); // 60% 不變 120%
+      expect(m.warnings.some((w) => /PX.*重複/.test(w.message) && /保留更新較新的 B/.test(w.message))).toBe(true);
+      expect(m.warnings.some((w) => /無法自動判定歸屬/.test(w.message) && /a-allocation\.csv/.test(w.message) && /b-allocation\.csv/.test(w.message))).toBe(true);
+    }
+  });
+});
+
+// --- 驗收 3：同 PM 新舊版、PM 取代、同檔名都有警告，不誤刪勝方 ---
+describe('驗收 3：新舊版 / 取代 / 同名檔案的警告', () => {
+  it('同 PM 兩檔重複定義同一專案：警告新舊版（不再靜默）', () => {
+    const { m } = runBatch([
+      { name: 'team-a-old.csv', buffer: projCsv('Amy', '2026-11-01', 'P1') },
+      { name: 'team-a-new.csv', buffer: projCsv('Amy', '2026-11-25', 'P1') },
+    ]);
+    expect(m.dataset.projects).toHaveLength(1);
+    expect(m.warnings.some((w) => /新舊版本/.test(w.message) && /team-a-old\.csv/.test(w.message) && /team-a-new\.csv/.test(w.message))).toBe(true);
+  });
+
+  it('既有資料的 PM 被取代：報告列出更新/移除的專案與明細', () => {
+    const base = {
+      projects: [
+        { ProjectID: 'P1', ProjectName: '舊一', PM: 'A', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-01' },
+        { ProjectID: 'P2', ProjectName: '舊二', PM: 'A', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-01' },
+      ],
+      challenges: [], milestones: [],
+      allocation: [{ Member: 'M1', Role: '', ProjectID: 'P2', Allocation: 60, Capacity: 100 }],
+    };
+    const { m } = runBatch([{ name: 'team-a-new.csv', buffer: projCsv('A', '2026-11-25', 'P1') }], base);
+    expect(m.dataset.projects.map((p) => p.ProjectID)).toEqual(['P1']); // P2 已移除
+    expect(m.dataset.allocation).toHaveLength(0); // M1 的投入隨 P2 移除
+    const w = m.warnings.find((x) => /已取代 PM A 的既有資料/.test(x.message));
+    expect(w).toBeTruthy();
+    expect(w.message).toContain('更新 1 筆（P1）');
+    expect(w.message).toContain('移除 1 筆未再出現的專案（P2）');
+    expect(w.message).toContain('投入 1');
+  });
+
+  it('兩位 PM 都用範本同名檔案：同名警告 + 勝方整組保留（不誤刪勝方）', () => {
+    const a = { name: 'DeptPulse_template.csv', buffer: projCsv('A', '2026-11-01', 'PX') };
+    const b = { name: 'DeptPulse_template.csv', buffer: projCsv('B', '2026-11-25', 'PX') };
+    for (const order of [[a, b], [b, a]]) {
+      const { m } = runBatch(order);
+      expect(m.dataset.projects.map((p) => p.PM)).toEqual(['B']); // 勝方資料完整保留
+      expect(m.warnings.some((w) => /同名檔案「DeptPulse_template\.csv」/.test(w.message))).toBe(true);
+      expect(m.warnings.some((w) => /PX.*保留更新較新的 B/.test(w.message))).toBe(true);
+    }
+  });
+});
+
+// --- 驗收 4：CSV ProjectID 驗證（main 已修好；鎖定行為） ---
+describe('驗收 4：未知 ProjectID 逐列拒絕、無幽靈成員', () => {
+  it('無法對應到專案的列：錯誤附檔名與列號、該列捨棄、成員統計不受污染', () => {
+    const { m, parsed } = runBatch([
+      { name: 'projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP1,專案一,A,G\n') },
+      { name: 'allocation.csv', buffer: enc('Member,Role,ProjectID,Allocation\n幽靈,,P-GHOST,60\n小明,,P1,40\n') },
+    ]);
+    const parseErr = parsed[1].issues.find((i) => i.severity === 'error' && /P-GHOST/.test(i.message));
+    expect(parseErr).toMatchObject({ file: 'allocation.csv', row: 2, column: 'ProjectID' });
+    expect(m.dataset.allocation.map((a) => a.Member)).toEqual(['小明']); // 幽靈列已拒
+    const loads = memberLoads(m.dataset, {});
+    expect(loads.map((l) => l.member)).toEqual(['小明']); // 無幽靈成員
+    expect(loads[0].utilization).toBe(40);
+  });
+});
+
+// --- 驗收 5：百分比單位（CSV 與 xlsx 統一約定）的邊界 ---
+describe('驗收 5：百分比邊界（0、0.5、1、1.0、50、100、60%、100%、空白、負數、>100）', () => {
+  it('CSV 端到端：純數字照字面（1 = 1%），% 字串去 %，負數/>100/空白是錯誤', () => {
+    const csv = [
+      'Member,Role,ProjectID,Allocation',
+      'A0,,P1,0',
+      'A05,,P1,0.5',
+      'A1,,P1,1',
+      'A10,,P1,1.0',
+      'A50,,P1,50',
+      'A100,,P1,100',
+      'A60p,,P1,60%',
+      'A100p,,P1,100%',
+      'Aneg,,P1,-5',
+      'Aover,,P1,150',
+      'Ablank,,P1,',
+    ].join('\n');
+    const r = parseCsvBytes(enc(csv + '\n'), 'allocation.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    const byMember = new Map(r.dataset.allocation.map((a) => [a.Member, a.Allocation]));
+    expect(byMember.get('A0')).toBe(0);
+    expect(byMember.get('A05')).toBe(0.5);
+    expect(byMember.get('A1')).toBe(1); // 不再被當成 100%
+    expect(byMember.get('A10')).toBe(1);
+    expect(byMember.get('A50')).toBe(50);
+    expect(byMember.get('A100')).toBe(100);
+    expect(byMember.get('A60p')).toBe(60);
+    expect(byMember.get('A100p')).toBe(100);
+    // 錯誤列：負數、>100、空白（Allocation 必填）
+    const errs = r.issues.filter((i) => i.severity === 'error');
+    expect(errs.map((i) => i.row).sort((x, y) => x - y)).toEqual([2 + 8, 2 + 9, 2 + 10]);
+    expect(errs.some((i) => /超出 0–100/.test(i.message) && /-5/.test(i.message))).toBe(true);
+    expect(errs.some((i) => /超出 0–100/.test(i.message) && /150/.test(i.message))).toBe(true);
+    expect(errs.some((i) => /無效或缺少/.test(i.message))).toBe(true);
+    expect(r.dataset.allocation).toHaveLength(8);
+  });
+
+  it('xlsx 端到端：% 格式儲存格 ×100（0.45 -> 45、1 -> 100）；純數字照字面（1 -> 1）', () => {
+    const mk = (z) => {
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet([
+        ['Member', 'Role', 'ProjectID', 'Allocation'],
+        ['Amy', '', 'P1', 0.45],
+        ['Bob', '', 'P1', 1],
+      ]);
+      if (z) {
+        ws['D2'].z = z;
+        ws['D3'].z = z;
+      }
+      wb.Sheets['Allocation'] = ws;
+      wb.SheetNames.push('Allocation');
+      return new Uint8Array(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    };
+    const withFmt = parseFileBuffer(mk('0%'), 'fmt.xlsx', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(withFmt.dataset.allocation.find((a) => a.Member === 'Amy').Allocation).toBe(45);
+    expect(withFmt.dataset.allocation.find((a) => a.Member === 'Bob').Allocation).toBe(100);
+    const plain = parseFileBuffer(mk(null), 'plain.xlsx', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(plain.dataset.allocation.find((a) => a.Member === 'Amy').Allocation).toBe(0.45);
+    expect(plain.dataset.allocation.find((a) => a.Member === 'Bob').Allocation).toBe(1);
+  });
+
+  it('parsePercentCell 直接邊界', () => {
+    expect(parsePercentCell(0)).toBe(0);
+    expect(parsePercentCell(0.5)).toBe(0.5);
+    expect(parsePercentCell(1)).toBe(1);
+    expect(parsePercentCell(1, { percentFormat: true })).toBe(100);
+    expect(parsePercentCell(50)).toBe(50);
+    expect(parsePercentCell(100)).toBe(100);
+    expect(parsePercentCell('100%')).toBe(100);
+    expect(parsePercentCell('60%')).toBe(60);
+    expect(parsePercentCell('')).toBeNull();
+    expect(parsePercentCell(null)).toBeNull();
+    expect(parsePercentCell(-5)).toBe(-5); // 範圍檢查由 validateRow 報錯
+    expect(parsePercentCell(150)).toBe(150);
+  });
+});
+
+// --- 驗收 7：權重 0 是合法值；分數恆 0–100 ---
+describe('驗收 7：設定值 0 與健康分數正規化', () => {
+  const allGreen = { projects: [{ ProjectID: 'P1', PM: 'A', Status: 'G', Priority: 'High' }], challenges: [], milestones: [], allocation: [] };
+  const allRed = { projects: [{ ProjectID: 'P1', PM: 'A', Status: 'R', Priority: 'High' }], challenges: [], milestones: [], allocation: [] };
+
+  it('parseNumberSetting：填 0 保留 0；未填/無效/負數回預設', () => {
+    expect(parseNumberSetting('0', 0.2)).toBe(0);
+    expect(parseNumberSetting('', 0.2)).toBe(0.2);
+    expect(parseNumberSetting(null, 0.2)).toBe(0.2);
+    expect(parseNumberSetting('abc', 0.2)).toBe(0.2);
+    expect(parseNumberSetting('-5', 0.2)).toBe(0.2); // 舊版會存成 -5
+    expect(parseNumberSetting('0.6', 0.2)).toBe(0.6);
+  });
+
+  it('全綠 + wP=1 其他 0：分數 100（舊版在此會變 160）', () => {
+    expect(healthScore(allGreen, { today: TODAY, weights: { wP: 1, wM: 0, wW: 0, wC: 0 } }).score).toBe(100);
+  });
+
+  it('權重和不等於 1 也不會超過 100（正規化）', () => {
+    // 使用者填 wP=1、其他被舊版改回 0.2 的情境：總和 1.6，全綠仍應 <= 100
+    const h = healthScore(allGreen, { today: TODAY, weights: { wP: 1, wM: 0.2, wW: 0.2, wC: 0.2 } });
+    expect(h.score).toBeLessThanOrEqual(100);
+    expect(h.score).toBeGreaterThanOrEqual(0);
+    // 極端大權重也夾在 0–100（正規化：舊版會算出 5000）
+    const big = healthScore(allRed, { today: TODAY, weights: { wP: 50, wM: 50, wW: 0, wC: 0 } });
+    expect(big.score).toBe(50); // (0×50 + 100×50) / 100
+  });
+
+  it('權重全 0：採等權平均，不除以零', () => {
+    const h = healthScore(allRed, { today: TODAY, weights: { wP: 0, wM: 0, wW: 0, wC: 0 } });
+    expect(h.score).toBe(75); // (0+100+100+100)/4
+  });
+});
+
+// --- 驗收 8：單一損壞 xlsx 逐檔隔離 ---
+describe('驗收 8：損壞檔只讓該檔失敗', () => {
+  const good = { name: 'projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP1,專案一,A,G\n') };
+  const truncated = () => new Uint8Array(
+    readFileSync(new URL('../public/samples/DeptPulse_sample.xlsx', import.meta.url)).slice(0, 300),
+  );
+
+  it('截斷的 xlsx：不拋例外、標記 failed、原因入報告、其他檔正常', () => {
+    const { m, parsed } = runBatch([good, { name: 'broken.xlsx', buffer: truncated() }]);
+    expect(parsed[0].dataset.projects).toHaveLength(1); // 好檔照常解析
+    expect(parsed[1].failed).toBe(true);
+    expect(parsed[1].failedReason).toMatch(/無法解析/);
+    expect(parsed[1].issues.some((i) => i.severity === 'error' && /broken\.xlsx|已跳過/.test(`${i.file}${i.message}`))).toBe(true);
+    expect(m.dataset.projects.map((p) => p.ProjectID)).toEqual(['P1']); // 合併完成
+    expect(m.errors).toHaveLength(0);
+  });
+
+  it('0-byte 與偽裝 xlsx 也不影響其他檔', () => {
+    for (const bad of [
+      { name: 'empty.xlsx', buffer: new Uint8Array(0) },
+      { name: 'fake.xlsx', buffer: enc('hello,not,an,xlsx\n1,2,3,4\n') },
+    ]) {
+      const { m, parsed } = runBatch([good, bad]);
+      expect(m.dataset.projects.map((p) => p.ProjectID)).toEqual(['P1']);
+      expect(parsed[1].issues.some((i) => i.severity === 'error')).toBe(true);
+    }
+  });
+});

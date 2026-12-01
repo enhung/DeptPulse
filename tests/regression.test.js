@@ -303,7 +303,7 @@ describe('mergeBatch is order-independent', () => {
       ['Alice', 'P_OLD', 60], ['Ken', 'P_KEEP', 20], ['Yan', 'P_X', 60],
     ]);
     expect(m.dataset.challenges.map((c) => c.Challenge)).toEqual(['ch1']);
-    expect(m.warnings.filter((w) => /P_X.*重複/.test(w.message))).toHaveLength(1);
+    expect(m.warnings.filter((w) => /P_X.*間重複.*保留更新較新/.test(w.message))).toHaveLength(1);
     const orphanFiles = m.errors.map((e) => `${e.file}#${e.row}`).sort();
     expect(orphanFiles).toEqual(['da.csv#3', 'dc.csv#3']);
   });

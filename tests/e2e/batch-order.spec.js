@@ -42,7 +42,9 @@ test('updating a project with details first keeps the new rows', async ({ page }
   ]);
   await expect(page.locator('#loadBody')).toContainText('Alice 60%');
   await expect(page.locator('#loadBody')).not.toContainText('Alice 40%');
-  await expect(page.locator('#report')).toBeHidden();
+  // PM 的舊資料被取代不再是靜默刪除：報告必須列出取代內容
+  await expect(page.locator('#report')).toBeVisible();
+  await expect(page.locator('#report')).toContainText('已取代 PM A 的既有資料');
 });
 
 // 同名工作簿的跨 PM 衝突：兩份都叫 DeptPulse.xlsx（不同資料夾），各有專案 PX。

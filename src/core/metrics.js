@@ -173,7 +173,13 @@ export function healthScore(dataset, opts = {}) {
   const m = milestoneScore(dataset.milestones, opts);
   const wl = workloadScore(dataset, opts);
   const c = challengeScore(dataset);
-  const score = Math.round(w.wP * p + w.wM * m + w.wW * wl + w.wC * c);
+  // 權重依總和正規化：任何合法權重（含 0）都讓分數落在 0–100
+  // （wP=1 其他=0 時全綠 = 100，不再出現 1.6×100=160）。全 0 時退回等權平均。
+  const sum = w.wP + w.wM + w.wW + w.wC;
+  const raw = sum > 0
+    ? (w.wP * p + w.wM * m + w.wW * wl + w.wC * c) / sum
+    : (p + m + wl + c) / 4;
+  const score = Math.max(0, Math.min(100, Math.round(raw)));
   const band = score >= 80 ? 'green' : score >= 60 ? 'yellow' : 'red';
   const bandLabel = band === 'green' ? '健康' : band === 'yellow' ? '注意' : '警示';
   return { score, band, bandLabel, sub: { project: r(p), milestone: r(m), workload: r(wl), challenge: r(c) } };

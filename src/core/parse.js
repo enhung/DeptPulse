@@ -4,15 +4,17 @@ import {
   SHEETS, SHEET_NAMES, mapHeaders, detectSheetType,
   normalizeRAG, normalizePriority, normalizeImpact,
   normalizeMilestoneStatus, normalizeOpenClosed,
-  parsePercentCell, parseDateCell, todayISO, daysBetween,
+  parsePercentCell, isPercentFormat, parseDateCell, todayISO, daysBetween,
 } from './schema.js';
 
 export function emptyDataset() {
   return { projects: [], challenges: [], milestones: [], allocation: [] };
 }
 
-// Validate one mapped row object. Returns {row, issues[]} — row is normalized or null if error-skipped.
-function validateRow(sheet, obj, rowNum, ctx) {
+// Validate one mapped row object. fmts: column key -> Excel number format (z),
+// used to tell percent-format cells (0–1 ratios) from plain 0–100 numbers.
+// Returns {row, issues[]} — row is normalized or null if error-skipped.
+function validateRow(sheet, obj, rowNum, ctx, fmts = {}) {
   const issues = [];
   const err = (column, message) => issues.push({ sheet, row: rowNum, column, severity: 'error', message });
   const warn = (column, message) => issues.push({ sheet, row: rowNum, column, severity: 'warning', message });
@@ -27,7 +29,7 @@ function validateRow(sheet, obj, rowNum, ctx) {
     if (!PM) err('PM', '缺少 PM');
     const Status = normalizeRAG(obj.Status);
     if (!Status) err('Status', `燈號無效：${obj.Status ?? ''}（請填 G/Y/R 或 綠/黃/紅）`);
-    let Progress = obj.Progress == null || obj.Progress === '' ? null : parsePercentCell(obj.Progress);
+    let Progress = obj.Progress == null || obj.Progress === '' ? null : parsePercentCell(obj.Progress, { percentFormat: isPercentFormat(fmts?.Progress) });
     if (obj.Progress != null && obj.Progress !== '' && Progress == null) err('Progress', `進度% 無效：${obj.Progress}`);
     if (Progress != null && (Progress < 0 || Progress > 100)) err('Progress', `進度% 超出 0–100：${obj.Progress}`);
     let StartDate = null; let EndDate = null; let LastUpdated = null;
@@ -105,12 +107,12 @@ function validateRow(sheet, obj, rowNum, ctx) {
     if (!Member) err('Member', '缺少成員（Member）');
     if (!ProjectID) err('ProjectID', '缺少專案編號（ProjectID）');
     else if (ctx?.projectIds && !ctx.projectIds.has(ProjectID)) err('ProjectID', `未知的專案編號：${ProjectID}`);
-    let Allocation = obj.Allocation == null || obj.Allocation === '' ? null : parsePercentCell(obj.Allocation);
+    let Allocation = obj.Allocation == null || obj.Allocation === '' ? null : parsePercentCell(obj.Allocation, { percentFormat: isPercentFormat(fmts?.Allocation) });
     if (Allocation == null) err('Allocation', `投入% 無效或缺少：${obj.Allocation ?? ''}`);
     else if (Allocation < 0 || Allocation > 100) err('Allocation', `投入% 超出 0–100：${obj.Allocation}`);
     let Capacity = null;
     if (obj.Capacity != null && obj.Capacity !== '') {
-      Capacity = parsePercentCell(obj.Capacity);
+      Capacity = parsePercentCell(obj.Capacity, { percentFormat: isPercentFormat(fmts?.Capacity) });
       if (Capacity == null) err('Capacity', `可用% 無效：${obj.Capacity}`);
       else if (Capacity <= 0 || Capacity > 100) err('Capacity', `可用% 超出範圍 (0,100]：${obj.Capacity}`);
     }
@@ -143,14 +145,39 @@ function toU8(buffer) {
   return buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
 }
 
+// Cell descriptor: { v, z } — value plus Excel number format. Percent-format
+// cells (z contains '%') hold 0–1 ratios and must be scaled ×100; everything
+// else is a literal 0–100 percent (see parsePercentCell in schema.js).
+function isCellDesc(c) {
+  return c != null && typeof c === 'object' && 'v' in c && 'z' in c;
+}
+function cellVal(c) {
+  return isCellDesc(c) ? c.v : c;
+}
+function cellFmt(c) {
+  return isCellDesc(c) ? c.z : undefined;
+}
+
 function sheetToRows(ws) {
-  // array-of-arrays, keep raw values, don't coerce dates yet
-  const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
-  return aoa;
+  if (!ws || !ws['!ref']) return [];
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  const rows = [];
+  for (let r = range.s.r; r <= range.e.r; r++) {
+    const row = [];
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      row.push(cell ? { v: cell.v, z: cell.z } : null);
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 function isEmptyRow(r) {
-  return !r || r.every((c) => c == null || String(c).trim() === '');
+  return !r || r.every((c) => {
+    const v = cellVal(c);
+    return v == null || String(v).trim() === '';
+  });
 }
 
 export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
@@ -160,7 +187,7 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
     issues.push({ file: fileName, sheet: sheetName, row: 1, column: '', severity: 'error', message: `缺少工作表或工作表為空：${sheetName}` });
     return { rows, issues };
   }
-  const header = aoa[0];
+  const header = (aoa[0] || []).map(cellVal);
   const { mapping, missing, unknownCols } = mapHeaders(sheetName, header);
   if (missing.length > 0) {
     issues.push({ file: fileName, sheet: sheetName, row: 1, column: missing.join(','), severity: 'error', message: `缺少必要欄位：${missing.join('、')}` });
@@ -176,9 +203,13 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
     if (isEmptyRow(raw)) continue;
     const rowNum = r + 1;
     const obj = {};
-    for (const [ci, key] of Object.entries(mapping)) obj[key] = raw[Number(ci)];
+    const fmts = {};
+    for (const [ci, key] of Object.entries(mapping)) {
+      obj[key] = cellVal(raw[Number(ci)]);
+      fmts[key] = cellFmt(raw[Number(ci)]);
+    }
     const effCtx = sheetName === 'Projects' ? ctx : { ...ctx, projectIds: ctx?.mergedProjectIds ?? projectIds };
-    const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx);
+    const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx, fmts);
     for (const i of ri) issues.push({ file: fileName, ...i });
     if (!row) continue;
     // Source tag on every row (projects included): file = display name (with
@@ -247,18 +278,21 @@ export function parseCsvBytes(u8, fileName, opts = {}) {
   const { text, encoding } = decodeCsvBytes(u8);
   let wb;
   try {
-    wb = XLSX.read(text, { type: 'string', cellDates: true });
+    // raw: true keeps every CSV cell as its original string ("1" stays "1",
+    // "60%" stays "60%") so the percent unit rule matches the visible text
+    // instead of SheetJS's numeric coercion.
+    wb = XLSX.read(text, { type: 'string', raw: true, cellDates: true });
   } catch (e) {
-    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: `CSV 解析失敗：${e?.message || e}` }], detected: null };
+    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 0, column: '', severity: 'error', message: `CSV 解析失敗（已跳過，不影響其他檔案）：${e?.message || e}` }], detected: null, failed: true, failedReason: `CSV 解析失敗：${e?.message || e}` };
   }
   const ws = wb.Sheets[wb.SheetNames[0]];
   const aoa = sheetToRows(ws);
   if (!aoa || aoa.length === 0) {
-    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: 'CSV 為空' }], detected: null };
+    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 0, column: '', severity: 'error', message: 'CSV 為空（已跳過）' }], detected: null, failed: true, failedReason: 'CSV 為空' };
   }
-  const detected = detectSheetType(aoa[0]);
+  const detected = detectSheetType(aoa[0].map(cellVal));
   if (!detected) {
-    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }], detected: null };
+    return { dataset: emptyDataset(), issues: [{ file: disp, sheet: '', row: 1, column: '', severity: 'error', message: '無法從標題列判斷表格類型（需要 Projects/Challenges/Milestones/Allocation 的必要欄位）' }], detected: null, failed: true, failedReason: '無法從標題列判斷表格類型' };
   }
   const issues = [];
   if (encoding === 'big5') {
@@ -285,8 +319,19 @@ export function parseFileBuffer(buffer, fileName, opts = {}) {
   if (lower.endsWith('.csv')) {
     return parseCsvBytes(u8, fileName, opts);
   }
-  const wb = XLSX.read(u8, { type: 'array', cellDates: true });
-  return parseWorkbook(wb, fileName, opts);
+  // 逐檔隔離：單一損壞的活頁簿只讓該檔失敗（附檔名與原因），不可中斷整批。
+  try {
+    const wb = XLSX.read(u8, { type: 'array', cellDates: true, cellNF: true });
+    return parseWorkbook(wb, fileName, opts);
+  } catch (e) {
+    const disp = opts.fileLabel ?? fileName;
+    return {
+      dataset: emptyDataset(),
+      issues: [{ file: disp, sheet: '', row: 0, column: '', severity: 'error', message: `檔案無法解析（可能損壞或格式不相符），已跳過、不影響其他檔案：${e?.message || e}` }],
+      failed: true,
+      failedReason: `檔案無法解析：${e?.message || e}`,
+    };
+  }
 }
 
 // Parse a batch of files (one import action, possibly multi-file). Two passes
@@ -308,12 +353,13 @@ export function parseFilesBatch(entries, opts = {}) {
   });
   const existing = new Set(opts.existingProjectIds ?? []);
   const parseOne = (t, known) => parseFileBuffer(t.buffer, t.name, { ...opts, knownProjectIds: known, sourceId: t.sourceId, fileLabel: t.fileLabel });
+  const withMeta = (results) => results.map((r, i) => ({ ...r, name: tagged[i].name, label: tagged[i].fileLabel }));
   const first = tagged.map((t) => parseOne(t, existing));
   const batchIds = new Set(existing);
   for (const r of first) for (const p of r.dataset.projects) batchIds.add(p.ProjectID);
   const grown = [...batchIds].some((id) => !existing.has(id));
-  if (!grown) return first;
-  return tagged.map((t) => parseOne(t, batchIds));
+  if (!grown) return withMeta(first);
+  return withMeta(tagged.map((t) => parseOne(t, batchIds)));
 }
 
 export function revalidateMerged(dataset, fileName = '合併檢查', opts = {}) {

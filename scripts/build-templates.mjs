@@ -38,6 +38,9 @@ const instructions = [
   ['DeptPulse 範本說明（請勿刪除此工作表）'],
   ['每個 PM 填一份活頁簿（或一組 CSV）。欄位可用英文或中文（括號內別名）。* 為必填。'],
   ['Projects: ProjectID 唯一；Status 填 G/Y/R（綠/黃/紅）；Progress 填 0–100；日期用 yyyy-mm-dd。'],
+  ['百分比欄位統一約定：填 0–100 的數字（60 = 60%）或含 % 的文字（60%）；'],
+  ['在 Excel 使用「百分比」儲存格格式時可輸入 0.6 這類比例值（顯示 60%，匯入自動 ×100）。'],
+  ['純數字 1 代表 1%（不是 100%）；0.5 代表 0.5%。'],
   ['Challenges/Milestones/Allocation 的 ProjectID 必須存在於 Projects。'],
   ['完成後在儀表板按「匯入檔案」一次匯入多檔；重新匯入只取代該 PM 的資料。'],
 ];
@@ -65,7 +68,11 @@ for (const name of SHEET_NAMES) {
   fsWrite(pub(`templates/${fname}`), '\uFEFF' + csv, 'utf8');
   csvFiles[fname] = '\uFEFF' + csv;
 }
-// minimal stored zip writer
+// minimal stored (method 0) zip writer.
+// Local file header layout (PKZIP spec): sig@0, version@4, flags@6,
+// method@8, time@10, date@12, crc@14, csize@18, usize@22, namelen@26,
+// extralen@28. The previous writer put the UTF-8 flag (0x0800) at offset 8 —
+// the METHOD field — so `unzip -t` reported "unknown compression method".
 function crc32(str) {
   const table = crc32.t || (crc32.t = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c; } return t; })());
   let crc = 0 ^ -1;
@@ -73,22 +80,30 @@ function crc32(str) {
   for (let i = 0; i < buf.length; i++) crc = (crc >>> 8) ^ table[(crc ^ buf[i]) & 0xff];
   return (crc ^ -1) >>> 0;
 }
+function dosDateTime(d = new Date()) {
+  const time = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff;
+  const date = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
+  return { time, date };
+}
 function makeZip(files) {
+  const { time, date } = dosDateTime();
   const parts = []; const central = []; let offset = 0;
   for (const [name, content] of Object.entries(files)) {
     const data = Buffer.from(content, 'utf8');
     const crc = crc32(content);
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 8);
-    lh.writeUInt16LE(0, 10); lh.writeUInt16LE(0, 12); lh.writeUInt16LE(0, 14);
-    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22);
     const nb = Buffer.from(name, 'utf8');
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6);
+    lh.writeUInt16LE(0, 8); lh.writeUInt16LE(time, 10); lh.writeUInt16LE(date, 12);
+    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22);
     lh.writeUInt16LE(nb.length, 26); lh.writeUInt16LE(0, 28);
     parts.push(lh, nb, data);
     const ch = Buffer.alloc(46);
-    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 6);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(0x0800, 8); ch.writeUInt16LE(0, 10); ch.writeUInt16LE(time, 12); ch.writeUInt16LE(date, 14);
     ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24);
-    ch.writeUInt16LE(nb.length, 28); ch.writeUInt32LE(offset, 42);
+    ch.writeUInt16LE(nb.length, 28); ch.writeUInt16LE(0, 30); ch.writeUInt16LE(0, 32);
+    ch.writeUInt16LE(0, 34); ch.writeUInt16LE(0, 36); ch.writeUInt32LE(0, 38); ch.writeUInt32LE(offset, 42);
     central.push(ch, nb);
     offset += lh.length + nb.length + data.length;
   }

@@ -129,20 +129,42 @@ export function normalizeOpenClosed(v) {
   return null;
 }
 
-export function parsePercentCell(v) {
-  // number 0..1 -> *100 (xlsx percent cell 0.45); number otherwise as-is.
-  // string: strip % then parseFloat.
+// 百分比單位統一約定（同步寫在 README 與範本說明）：
+// - 數字 + Excel「百分比」儲存格格式（z 含 %）：儲存格內部是 0–1 比例，×100
+//   （0.45 -> 45、1 -> 100，與 Excel 顯示一致）。
+// - 其他數字（CSV 一律是字串；xlsx 無 % 格式的儲存格）：照字面 0–100 百分點
+//   （60 -> 60、"1" -> 1、"0.5" -> 0.5；數字 1 不再被當成 100%）。
+// - 字串：去掉 % 號後照字面（"60%" -> 60、"100%" -> 100、"1" -> 1）。
+// 0–100 的範圍檢查由 validateRow 負責（負數、>100 列為錯誤）。
+export function parsePercentCell(v, opts = {}) {
   if (v == null || v === '') return null;
   if (typeof v === 'number') {
     if (!Number.isFinite(v)) return null;
-    const pct = v >= 0 && v <= 1 ? v * 100 : v;
+    const pct = opts.percentFormat ? v * 100 : v;
     return Math.round(pct * 100) / 100;
   }
-  const s = String(v).trim().replace(/%/g, '').trim();
-  if (s === '') return null;
-  const n = Number(s);
+  const s = String(v).trim();
+  const body = s.replace(/%/g, '').trim();
+  if (body === '') return null;
+  const n = Number(body);
   if (!Number.isFinite(n)) return null;
   return Math.round(n * 100) / 100;
+}
+
+// Excel percent number formats contain a literal '%' (e.g. '0%', '0.00%').
+export function isPercentFormat(z) {
+  return typeof z === 'string' && z.includes('%');
+}
+
+// 設定欄位解析：區分「未填」（空字串 -> fallback）與「填 0」（0 是合法值，
+// 不可像 `Number(v) || fallback` 一樣被改成預設）。無效或負數 -> fallback。
+export function parseNumberSetting(raw, fallback, opts = {}) {
+  const min = opts.min ?? 0;
+  const s = raw == null ? '' : String(raw).trim();
+  if (s === '') return fallback;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < min) return fallback;
+  return n;
 }
 
 function pad(n) {
