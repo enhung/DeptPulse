@@ -1,3 +1,3 @@
-﻿Member,Role,ProjectID,Allocation,Capacity
-王小明,PM,P-EX01,30,100
-李工程,後端,P-EX01,50,100
+﻿Member,Role,PM,ProjectID,Allocation,Capacity
+王小明,PM,王小明,P-EX01,30,100
+李工程,後端,王小明,P-EX01,50,100

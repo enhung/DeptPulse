@@ -32,6 +32,9 @@ export const SHEETS = {
   Allocation: [
     { key: 'Member', aliases: ['成員', '成员', '姓名'], required: true, type: 'text' },
     { key: 'Role', aliases: ['角色'], required: false, type: 'text' },
+    // 選填：跨 PM 的專案衝突時，以此欄判定明細歸屬（使用者決策 2026-12-01）。
+    // 沒填時沿用原做法：保留資料、報告點名、相同鍵去重。
+    { key: 'PM', aliases: ['負責PM', '负责PM', '專案經理', '专案经理'], required: false, type: 'text' },
     { key: 'ProjectID', aliases: ['專案編號'], required: true, type: 'text' },
     { key: 'Allocation', aliases: ['投入%', '投入', '分配%'], required: true, type: 'percent' },
     { key: 'Capacity', aliases: ['可用%', '可用'], required: false, type: 'percent' },

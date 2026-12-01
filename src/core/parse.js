@@ -118,7 +118,7 @@ function validateRow(sheet, obj, rowNum, ctx, fmts = {}) {
     }
     const hasError = issues.some((i) => i.severity === 'error');
     if (hasError) return { row: null, issues };
-    return { row: { Member, Role: t(obj.Role), ProjectID, Allocation, Capacity }, issues };
+    return { row: { Member, Role: t(obj.Role), PM: t(obj.PM), ProjectID, Allocation, Capacity }, issues };
   }
   return { row: null, issues };
 }
@@ -229,6 +229,20 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
   return { rows, issues };
 }
 
+// 使用者決策（2026-12-01）：同一檔案內所有非空投入%（至少 1 筆）都 ≤ 1 時，
+// 匯入報告出現 warning 提醒「可能把比例誤填成小數」（例如想填 45% 卻填 0.45）。
+// 資料仍照字面匯入，不自動換算；採用解析後的值，所以 Excel % 格式儲存格
+// （0.45 顯示 45%）不會誤報。
+export function allocationDecimalHint(rows, disp) {
+  const vals = (rows || []).map((r) => r.Allocation).filter((v) => v != null);
+  if (vals.length === 0) return null;
+  if (!vals.every((v) => v <= 1)) return null;
+  return {
+    file: disp, sheet: 'Allocation', row: 0, column: 'Allocation', severity: 'warning',
+    message: `此檔所有投入%（${vals.length} 筆）都 ≤ 1：可能把比例誤填成小數（例如想填 45% 卻填 0.45）。資料已照字面匯入、未自動換算；若應為百分比，請改填 0–100 的數值（45 = 45%）後重新匯入`,
+  };
+}
+
 // Parse a SheetJS workbook object. projectIds context: validate Projects first, then others against merged ids.
 export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
   const ctx = { today: opts.today ?? todayISO(), staleDays: opts.staleDays ?? 14, sourceId: opts.sourceId, fileLabel: opts.fileLabel };
@@ -263,7 +277,11 @@ export function parseWorkbook(wb, fileName = 'workbook.xlsx', opts = {}) {
     issues.push(...out.issues);
     if (name === 'Challenges') dataset.challenges = out.rows;
     if (name === 'Milestones') dataset.milestones = out.rows;
-    if (name === 'Allocation') dataset.allocation = out.rows;
+    if (name === 'Allocation') {
+      dataset.allocation = out.rows;
+      const hint = allocationDecimalHint(out.rows, disp);
+      if (hint) issues.push(hint);
+    }
   }
   void available;
   return { dataset, issues };
@@ -309,7 +327,11 @@ export function parseCsvBytes(u8, fileName, opts = {}) {
   if (detected === 'Projects') dataset.projects = out.rows;
   if (detected === 'Challenges') dataset.challenges = out.rows;
   if (detected === 'Milestones') dataset.milestones = out.rows;
-  if (detected === 'Allocation') dataset.allocation = out.rows;
+  if (detected === 'Allocation') {
+    dataset.allocation = out.rows;
+    const hint = allocationDecimalHint(out.rows, disp);
+    if (hint) issues.push(hint);
+  }
   return { dataset, issues, detected };
 }
 

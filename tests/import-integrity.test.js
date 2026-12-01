@@ -306,6 +306,138 @@ describe('驗收 7：設定值 0 與健康分數正規化', () => {
   });
 });
 
+// --- 驗收 5b：小數誤填提示（使用者決策 2026-12-01） ---
+describe('驗收 5b：整份檔案投入% 都 ≤ 1 時提示可能誤填小數', () => {
+  const allocCsvOf = (vals) => enc(`Member,Role,ProjectID,Allocation\n${vals.map((v, i) => `M${i},,P1,${v}`).join('\n')}\n`);
+  const hintOf = (r) => r.issues.find((i) => i.severity === 'warning' && /可能把比例誤填成小數/.test(i.message));
+
+  it('全部 ≤ 1（0.45、0.6）：出現警告附檔名，資料照字面匯入', () => {
+    const r = parseCsvBytes(allocCsvOf(['0.45', '0.6']), 'decimal-allocation.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    const hint = hintOf(r);
+    expect(hint).toBeTruthy();
+    expect(hint.file).toBe('decimal-allocation.csv');
+    expect(hint.message).toContain('0.45');
+    expect(r.dataset.allocation.map((a) => a.Allocation)).toEqual([0.45, 0.6]); // 不自動換算
+  });
+  it('混合（0.45 與 60）或全為正常值：不警告', () => {
+    expect(hintOf(parseCsvBytes(allocCsvOf(['0.45', '60']), 'mixed.csv', { today: TODAY, knownProjectIds: ['P1'] }))).toBeFalsy();
+    expect(hintOf(parseCsvBytes(allocCsvOf(['60', '100']), 'normal.csv', { today: TODAY, knownProjectIds: ['P1'] }))).toBeFalsy();
+  });
+  it('單筆 0 也會提示（0 ≤ 1）；空檔不提示', () => {
+    expect(hintOf(parseCsvBytes(allocCsvOf(['0']), 'zero.csv', { today: TODAY, knownProjectIds: ['P1'] }))).toBeTruthy();
+    const empty = parseCsvBytes(enc('Member,Role,ProjectID,Allocation\n'), 'empty.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(hintOf(empty)).toBeFalsy();
+  });
+  it('xlsx：無格式的小數會提示；% 格式儲存格（×100 後）不提示', () => {
+    const mk = (z) => {
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet([
+        ['Member', 'Role', 'ProjectID', 'Allocation'],
+        ['M1', '', 'P1', 0.45],
+        ['M2', '', 'P1', 0.6],
+      ]);
+      if (z) { ws['D2'].z = z; ws['D3'].z = z; }
+      wb.Sheets['Allocation'] = ws; wb.SheetNames.push('Allocation');
+      return new Uint8Array(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    };
+    expect(hintOf(parseFileBuffer(mk(null), 'plain.xlsx', { today: TODAY, knownProjectIds: ['P1'] }))).toBeTruthy();
+    const fmt = parseFileBuffer(mk('0%'), 'fmt.xlsx', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(hintOf(fmt)).toBeFalsy(); // % 格式：0.45 -> 45，不是小數誤填
+    expect(fmt.dataset.allocation.map((a) => a.Allocation)).toEqual([45, 60]);
+  });
+});
+
+// --- 驗收 2c：Allocation 選填 PM 欄（使用者決策 2026-12-01） ---
+describe('驗收 2c：Allocation PM 欄自動歸屬', () => {
+  const pmAllocCsv = (member, pm, pid, pct, header = 'PM') =>
+    enc(`Member,Role,${header},ProjectID,Allocation\n${member},,${pm},${pid},${pct}\n`);
+
+  it('中英欄名都支援（PM / 負責PM / 專案經理）', () => {
+    for (const header of ['PM', '負責PM', '專案經理']) {
+      const r = parseCsvBytes(pmAllocCsv('小明', 'Amy', 'P1', 60, header), 'allocation.csv', { today: TODAY, knownProjectIds: ['P1'] });
+      expect(r.dataset.allocation[0].PM).toBe('Amy');
+      expect(r.issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+    }
+    // 沒有 PM 欄的舊檔：PM 為空字串，行為不變
+    const r2 = parseCsvBytes(enc('Member,Role,ProjectID,Allocation\n小明,,P1,60\n'), 'old.csv', { today: TODAY, knownProjectIds: ['P1'] });
+    expect(r2.dataset.allocation[0].PM).toBe('');
+  });
+
+  it('跨 PM 衝突 + 兩側都有填 PM：自動歸屬，敗方明細排除、60% 不翻倍', () => {
+    for (const order of [[0, 1, 2, 3], [2, 3, 0, 1], [3, 1, 2, 0]]) {
+      const files = [
+        { name: 'a-projects.csv', buffer: projCsv('A', '2026-11-01', 'PX') },
+        { name: 'a-allocation.csv', buffer: pmAllocCsv('阿華', 'A', 'PX', 60) },
+        { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-05', 'PX') },
+        { name: 'b-allocation.csv', buffer: pmAllocCsv('小明', 'B', 'PX', 60, '負責PM') },
+      ];
+      const { m } = runBatch(order.map((i) => files[i]));
+      expect(m.dataset.projects.map((p) => p.PM)).toEqual(['B']);
+      expect(m.dataset.allocation.map((a) => a.Member)).toEqual(['小明']); // 敗方 A 的阿華被排除
+      expect(m.dataset.allocation.map((a) => a.Allocation)).toEqual([60]);
+      expect(memberLoads(m.dataset, {}).find((l) => l.member === '小明').utilization).toBe(60);
+      expect(m.warnings.some((w) => /PX.*保留更新較新的 B/.test(w.message))).toBe(true);
+      expect(m.warnings.some((w) => /無法自動判定歸屬/.test(w.message))).toBe(false); // 有 PM 欄 → 自動歸屬
+    }
+  });
+
+  it('既有 A 的資料在底、單獨匯入 B 的專案表＋有 PM 欄的 Allocation：自動歸屬', () => {
+    const base = {
+      projects: [{ ProjectID: 'PX', ProjectName: '叉', PM: 'A', Status: 'G', Priority: 'Med', LastUpdated: '2026-11-01' }],
+      challenges: [], milestones: [],
+      allocation: [{ Member: '阿華', Role: '', PM: 'A', ProjectID: 'PX', Allocation: 60, Capacity: 100 }],
+    };
+    const { m } = runBatch([
+      { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-05', 'PX') },
+      { name: 'b-allocation.csv', buffer: pmAllocCsv('小明', 'B', 'PX', 60, '負責PM') },
+    ], base);
+    expect(m.dataset.projects.map((p) => p.PM)).toEqual(['B']); // 勝方
+    expect(m.dataset.allocation.map((a) => a.Member)).toEqual(['小明']); // A 的舊明細隨敗方排除
+    expect(m.warnings.some((w) => /PX.*保留更新較新的 B/.test(w.message))).toBe(true);
+    expect(m.warnings.some((w) => /無法自動判定歸屬/.test(w.message))).toBe(false);
+  });
+
+  it('PM 標記不屬於衝突雙方：保留並在報告點名', () => {
+    const { m } = runBatch([
+      { name: 'a-projects.csv', buffer: projCsv('A', '2026-11-01', 'PX') },
+      { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-05', 'PX') },
+      { name: 'c-allocation.csv', buffer: pmAllocCsv('路人', 'C', 'PX', 60) },
+    ]);
+    expect(m.dataset.allocation.map((a) => a.Member)).toEqual(['路人']); // 不靜默刪除
+    const note = m.warnings.find((w) => /無法自動判定歸屬/.test(w.message));
+    expect(note).toBeTruthy();
+    expect(note.message).toContain('標記 PM：C');
+    expect(note.message).toContain('不屬於衝突雙方');
+  });
+
+  it('沒填 PM 的明細維持原做法：保留、點名、同鍵去重', () => {
+    const { m } = runBatch([
+      { name: 'a-projects.csv', buffer: projCsv('A', '2026-11-01', 'PX') },
+      { name: 'b-projects.csv', buffer: projCsv('B', '2026-11-05', 'PX') },
+      { name: 'a-allocation.csv', buffer: enc('Member,Role,ProjectID,Allocation\n小明,,PX,60\n') },
+      { name: 'b-allocation.csv', buffer: enc('Member,Role,ProjectID,Allocation\n小明,,PX,60\n') },
+    ]);
+    expect(m.dataset.allocation).toHaveLength(1); // 同鍵去重
+    expect(m.dataset.allocation[0].Allocation).toBe(60);
+    const note = m.warnings.find((w) => /無法自動判定歸屬/.test(w.message));
+    expect(note).toBeTruthy();
+    expect(note.message).toContain('a-allocation.csv');
+    expect(note.message).toContain('b-allocation.csv');
+  });
+
+  it('範本 round-trip：產出的 allocation.csv/xlsx 帶 PM 欄且解析乾淨', () => {
+    const csvBuf = new Uint8Array(readFileSync(new URL('../public/templates/allocation.csv', import.meta.url)));
+    const r = parseCsvBytes(new Uint8Array(csvBuf.slice(3)), 'allocation.csv', { today: TODAY, knownProjectIds: ['P-EX01'] }); // 去 BOM
+    expect(r.issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+    expect(r.dataset.allocation.every((a) => a.PM === '王小明')).toBe(true);
+    const xlsxBuf = new Uint8Array(readFileSync(new URL('../public/templates/DeptPulse_template.xlsx', import.meta.url)));
+    const wb = parseFileBuffer(xlsxBuf, 'DeptPulse_template.xlsx', { today: TODAY, knownProjectIds: ['P-EX01', 'P-EX02'] });
+    expect(wb.issues.filter((i) => i.severity === 'error')).toHaveLength(0);
+    expect(wb.dataset.allocation.every((a) => a.PM === '王小明')).toBe(true);
+    expect(wb.issues.some((i) => /可能把比例誤填成小數/.test(i.message ?? ''))).toBe(false); // 30/50 不是小數誤填
+  });
+});
+
 // --- 驗收 8：單一損壞 xlsx 逐檔隔離 ---
 describe('驗收 8：損壞檔只讓該檔失敗', () => {
   const good = { name: 'projects.csv', buffer: enc('ProjectID,ProjectName,PM,Status\nP1,專案一,A,G\n') };

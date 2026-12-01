@@ -28,6 +28,8 @@ Department health dashboard for a department head managing several PMs: project 
 
 注意：在 xlsx **沒有** % 格式的儲存格輸入 `0.45`，會被視為 **0.45%** 而不是 45%。
 
+**小數誤填提示**：同一個檔案裡若所有非空的投入%（至少 1 筆）都 ≤ 1，匯入報告會出現警告——「可能把比例誤填成小數（例如想填 45% 卻填 0.45）」，並列出檔名。資料仍照字面匯入、不自動換算；若確實應為百分比，請改填 0–100 的數值後重新匯入。
+
 ## 匯入 / 合併 / 清除
 
 - 一次匯入多檔（`.xlsx` `.xls` `.csv`）；CSV 以標題列判斷表格類型，**關聯驗證與 xlsx 相同**：Challenges / Milestones / Allocation 的 `ProjectID` 必須存在（同批匯入的 Projects CSV 也算）；未知編號的列會進錯誤報告並略過，不會污染負載統計（不會出現幽靈成員）。
@@ -36,7 +38,7 @@ Department health dashboard for a department head managing several PMs: project 
 - **依 PM 合併（與順序無關）**：整批檔案先全部解析（每檔配唯一來源 ID，同名檔以「第 N 個檔案」區分並顯示於報告——同名檔案不會互相覆蓋，也會提示同名），再依 PM 分組——每個被觸及的 PM 只做一次完整替換（專案＋其挑戰/里程碑/投入），**報告會逐 PM 列出取代了什麼**（更新幾筆、移除幾筆未再出現的專案與其明細），接著全域處理一次跨 PM 衝突、最後統一跑一次孤兒清理；同一批檔案無論什麼順序結果都相同（決勝只看日期/PM/檔名/內容，不看處理順序）。**沒有任何靜默刪除**：捨棄的每一列都會出現在匯入報告。
 - 跨檔同 `ProjectID` 不同 PM 時，取 `LastUpdated` 較新者**整組勝出**（專案列＋該專案的挑戰/里程碑/投入明細），落敗方的同專案列與明細整組捨棄並警告（避免兩份 60% 加成 phantom 120%）。
 - **同 PM 的新舊版本**（例如同一批誤選新舊兩版檔案）：同一 `ProjectID` 保留較新檔案的整組資料，較舊檔案對該專案的明細捨棄，並在報告警告新舊版衝突；未隨附專案表的明細檔（CSV 組合常見）若對同專案重複提供同一成員/明細，會**去重為一筆**並警告，同一成員的 60% 不會變成 120%。
-- 已知限制：明細 CSV 沒有 PM 欄，跨 PM 衝突時若「沒有隨附專案表」的明細檔也引用了衝突專案，無法自動判定它屬於哪一方——這類檔案會**保留並在報告中明確列出、請你確認**（若屬敗方請從檔案移除後重新匯入）。若希望全自動判定，可考慮在 Allocation 範本加選填 PM 欄（歡迎提 issue 討論）。
+- **明細歸屬（Allocation 選填 PM 欄）**：Allocation 範本有選填的 `PM` 欄（中英欄名皆可，如 `PM` / `負責PM`）。有填時，跨 PM 衝突以此欄自動判定明細歸屬——敗方的明細整組排除、勝方的保留，不需要人工確認。沒填時沿用原做法：保留資料、在報告點名請你確認、相同鍵（成員/挑戰/里程碑）去重。多位 PM 的資料放在同一份明細檔時建議填寫。
 - 「全部取代」勾選後再匯入即清空重來。「清除資料」刪除本機快取（需確認）。
 - 篩選（PM/燈號/優先級）適用所有面板：團隊負載與超載 KPI 只顯示篩選相關成員，但每人總量仍是跨 PM 全域加總；PM 總覽只列篩選中的 PM。
 - 隱私：無後端、無分析、執行時無網路請求（CSP `default-src 'self'`）。
@@ -62,8 +64,8 @@ Health = round(0.4×Project + 0.2×Milestone + 0.2×Workload + 0.2×Challenge)
 ```bash
 npm ci
 npm run dev     # 開發伺服器
-npm test        # Vitest（66 tests：core / regression / import-integrity / templates）
-npm run test:e2e  # Playwright 1920x1080（7 tests；先 build，用 preview server；截圖存 docs/screenshots/）
+npm test        # Vitest（76 tests：core / regression / import-integrity / templates）
+npm run test:e2e  # Playwright 1920x1080（9 tests；先 build，用 preview server；截圖存 docs/screenshots/）
 npm run build   # Vite build + 範本產生 → dist/
 ```
 

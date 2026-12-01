@@ -29,8 +29,8 @@ const examples = {
     { ProjectID: 'P-EX02', Milestone: '設計定稿', DueDate: '2026-12-10', Status: 'At risk' },
   ],
   Allocation: [
-    { Member: '王小明', Role: 'PM', ProjectID: 'P-EX01', Allocation: 30, Capacity: 100 },
-    { Member: '李工程', Role: '後端', ProjectID: 'P-EX01', Allocation: 50, Capacity: 100 },
+    { Member: '王小明', Role: 'PM', PM: '王小明', ProjectID: 'P-EX01', Allocation: 30, Capacity: 100 },
+    { Member: '李工程', Role: '後端', PM: '王小明', ProjectID: 'P-EX01', Allocation: 50, Capacity: 100 },
   ],
 };
 
@@ -41,6 +41,9 @@ const instructions = [
   ['百分比欄位統一約定：填 0–100 的數字（60 = 60%）或含 % 的文字（60%）；'],
   ['在 Excel 使用「百分比」儲存格格式時可輸入 0.6 這類比例值（顯示 60%，匯入自動 ×100）。'],
   ['純數字 1 代表 1%（不是 100%）；0.5 代表 0.5%。'],
+  ['若整份檔案的投入% 都 ≤ 1（例如全部填 0.45 這種小數），匯入時會警告可能把比例誤填成小數。'],
+  ['Allocation 有選填欄 PM（PM／負責PM）：多位 PM 的資料放在同一檔時建議填寫，'],
+  ['跨 PM 的專案衝突會以此欄自動判定明細歸屬（沒填則保留資料並在報告點名請你確認）。'],
   ['Challenges/Milestones/Allocation 的 ProjectID 必須存在於 Projects。'],
   ['完成後在儀表板按「匯入檔案」一次匯入多檔；重新匯入只取代該 PM 的資料。'],
 ];
