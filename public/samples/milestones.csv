@@ -1,19 +1,19 @@
 ﻿ProjectID,Milestone,DueDate,Status
-P-A01,Beta 上線,2026-11-25,On track
-P-A01,正式上線,2027-01-29,On track
-P-A02,設計定稿,2026-12-10,At risk
-P-A02,開發完成,2027-01-14,On track
-P-A03,驗收,2026-12-20,On track
-P-B01,金流串接完成,2026-11-20,Late
-P-B01,壓力測試,2026-12-15,At risk
-P-B02,報表初版,2026-12-12,On track
-P-B03,上線,2026-11-10,Done
-P-C01,推播 MVP,2026-12-18,On track
-P-C02,實驗結案,2027-01-09,On track
-P-C03,ETL 穩定,2026-11-28,On track
-P-C04,儀表板上線,2027-01-04,On track
-P-D01,權限上線,2027-01-24,On track
-P-D02,稽核上線,2027-02-03,On track
-P-D03,通知 MVP,2026-12-08,At risk
-P-D04,搜尋優化上線,2027-02-18,On track
-P-A03,舊版下線,2026-12-30,On track
+P-A01,Beta 上線,2026-11-27,On track
+P-A01,正式上線,2027-01-31,On track
+P-A02,設計定稿,2026-12-12,At risk
+P-A02,開發完成,2027-01-16,On track
+P-A03,驗收,2026-12-22,On track
+P-B01,金流串接完成,2026-11-22,Late
+P-B01,壓力測試,2026-12-17,At risk
+P-B02,報表初版,2026-12-14,On track
+P-B03,上線,2026-11-12,Done
+P-C01,推播 MVP,2026-12-20,On track
+P-C02,實驗結案,2027-01-11,On track
+P-C03,ETL 穩定,2026-11-30,On track
+P-C04,儀表板上線,2027-01-06,On track
+P-D01,權限上線,2027-01-26,On track
+P-D02,稽核上線,2027-02-05,On track
+P-D03,通知 MVP,2026-12-10,At risk
+P-D04,搜尋優化上線,2027-02-20,On track
+P-A03,舊版下線,2027-01-01,On track

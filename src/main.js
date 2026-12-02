@@ -414,7 +414,9 @@ function renderReport(issues, fileSummaries = [], ctx = {}) {
     cancelled: '已取消全部取代：未變更任何資料（本次選的檔案未匯入）。',
   };
   const outcome = outcomeLines[ctx.outcome] ? ctx.outcome : 'ok';
-  sec.hidden = issues.length === 0 && outcome === 'ok';
+  // 多檔成功、零警告時也要顯示逐檔成功筆數（Codex #6）：
+  // 只有多檔（>1）才在無 issues 時顯示；單檔乾淨匯入維持隱藏。
+  sec.hidden = issues.length === 0 && outcome === 'ok' && fileSummaries.length < 2;
   const sum = el('div', `共 ${issues.length} 項：錯誤 ${errs}（該列略過）、警告 ${warns}（保留該列）。有效專案 ${dataset.projects.length} 筆。`);
   body.appendChild(sum);
   if (outcome !== 'ok') body.appendChild(el('div', outcomeLines[outcome], 'fileFail'));
@@ -437,16 +439,19 @@ function renderReport(issues, fileSummaries = [], ctx = {}) {
     }
     body.appendChild(box);
   }
-  const t = document.createElement('table');
-  const tr = document.createElement('tr');
-  ['檔案', '工作表', '列', '欄', '等級', '訊息'].forEach((h) => { const th = document.createElement('th'); th.textContent = h; tr.appendChild(th); });
-  t.appendChild(tr);
-  issues.slice(0, 200).forEach((i) => {
-    const r = document.createElement('tr');
-    [i.file, i.sheet, i.row, i.column, i.severity, i.message].forEach((v) => { const td = document.createElement('td'); td.textContent = String(v); r.appendChild(td); });
-    t.appendChild(r);
-  });
-  body.appendChild(t);
+  // issues 表格：沒有 issues 時不渲染空表（只留逐檔彙總）。
+  if (issues.length > 0) {
+    const t = document.createElement('table');
+    const tr = document.createElement('tr');
+    ['檔案', '工作表', '列', '欄', '等級', '訊息'].forEach((h) => { const th = document.createElement('th'); th.textContent = h; tr.appendChild(th); });
+    t.appendChild(tr);
+    issues.slice(0, 200).forEach((i) => {
+      const r = document.createElement('tr');
+      [i.file, i.sheet, i.row, i.column, i.severity, i.message].forEach((v) => { const td = document.createElement('td'); td.textContent = String(v); r.appendChild(td); });
+      t.appendChild(r);
+    });
+    body.appendChild(t);
+  }
 }
 
 function download(url, name) { const a = document.createElement('a'); a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000); }
