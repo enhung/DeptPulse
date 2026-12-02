@@ -154,9 +154,24 @@ export function parsePercentCell(v, opts = {}) {
   return Math.round(n * 100) / 100;
 }
 
-// Excel percent number formats contain a literal '%' (e.g. '0%', '0.00%').
+// Excel percent number formats contain a real, unescaped '%' (e.g. '0%',
+// '0.00%'). A '%' inside a quoted literal ('0"%"') or after a backslash
+// escape ('0\%') is just displayed text — those formats are NOT percent
+// scaling, and treating them as such turned a plain 60 into 6000.
 export function isPercentFormat(z) {
-  return typeof z === 'string' && z.includes('%');
+  if (typeof z !== 'string') return false;
+  let inQuote = false;
+  for (let i = 0; i < z.length; i++) {
+    const c = z[i];
+    if (inQuote) {
+      if (c === '"') inQuote = false;
+      continue;
+    }
+    if (c === '\\') { i++; continue; } // \X：下一個字元是字面值，跳過
+    if (c === '"') { inQuote = true; continue; } // "..."：字面文字段
+    if (c === '%') return true;
+  }
+  return false;
 }
 
 // 設定欄位解析：區分「未填」（空字串 -> fallback）與「填 0」（0 是合法值，

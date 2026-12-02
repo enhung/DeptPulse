@@ -350,11 +350,18 @@ export function mergeBatch(base, fileResults, opts = {}) {
       const list = byId.get(r.ProjectID);
       if (!list || list.length < 2) { rows.push(r); continue; } // uncontested id: keep
       const w = winner.get(r.ProjectID);
-      // Allocation 選填 PM 欄：跨 PM 衝突時以標記判定歸屬。
+      // (1) First exclude loser versions: if the row's own file declared this project and
+      // that declaration lost the contest (self-contained workbook), the whole file belongs to the
+      // loser version — even if the row is labeled with the winner PM, it is excluded here;
+      // the project and its details must come from the same winning version.
+      const ls = loserSources.get(r.ProjectID);
+      const sk = r._src?.src ?? (r._src?.file ? 'file:' + r._src.file : null);
+      if (ls && sk && ls.has(sk)) continue; // loser version's own details: dropped, contest warning covers it
+      // (2) Then use the PM label (Allocation optional column) to determine cross-PM attribution.
       if (k === 'allocation' && r.PM) {
         const parties = new Set(list.map((c) => c.pm));
         if (parties.size > 1) {
-          if (parties.has(r.PM) && r.PM !== w.pm) continue; // 敗方標記：整組捨棄，衝突警告已載明
+          if (parties.has(r.PM) && r.PM !== w.pm) continue; // Loser-side label: whole group discarded, conflict warning already documented
           if (r.PM !== w.pm) {
             pool.push({ row: r, base: false, tier: 4 });
             noteOf(r.ProjectID, `${srcLabel(r)}（標記 PM：${r.PM}，不屬於衝突雙方）`);
@@ -365,9 +372,7 @@ export function mergeBatch(base, fileResults, opts = {}) {
         }
         // 同 PM 新舊版本：標記無法分辨版本，走下方來源判定＋去重。
       }
-      const ls = loserSources.get(r.ProjectID);
-      const sk = r._src?.src ?? (r._src?.file ? 'file:' + r._src.file : null);
-      if (ls && sk && ls.has(sk)) continue; // loser side's own details: dropped, contest warning covers it
+      // (3) 勝方來源檔（自含式活頁簿）與無法歸屬的明細檔。
       const srcs = claimSrcsById.get(r.ProjectID);
       if (srcs && srcs.size > 1 && (!sk || !srcs.has(sk))) {
         pool.push({ row: r, base: false, tier: 4 }); // 無法歸屬：去重後至多保留一筆，報告點名
@@ -384,11 +389,11 @@ export function mergeBatch(base, fileResults, opts = {}) {
         groups.get(key).push(e);
       }
       for (const [, g] of [...groups].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-        // Deterministic pick: confirmable-winner rows first (tier), then
-        // display label, then content — never batch order.
+        // Deterministic, order-independent pick: confirmable-winner rows first
+        // (tier), then row CONTENT — never the file label (同名檔案的「第N個」
+        // 標籤隨選取順序改變，用它排序會讓結果隨順序翻轉) or batch index.
         const sorted = [...g].sort((a, b) =>
           (a.tier - b.tier)
-          || srcLabel(a.row).localeCompare(srcLabel(b.row))
           || noSrc(a.row).localeCompare(noSrc(b.row)));
         const kept = sorted[0];
         rows.push(kept.row);
@@ -397,7 +402,7 @@ export function mergeBatch(base, fileResults, opts = {}) {
           warnings.push({
             file: '合併', sheet: k === 'allocation' ? 'Allocation' : k === 'challenges' ? 'Challenges' : 'Milestones',
             row: kept.row._src?.row ?? 0, column: '', severity: 'warning',
-            message: `專案 ${kept.row.ProjectID} 的${SHEET_ZH[k]}${NATURAL_DESC[k](kept.row)}重複：已保留 1 筆（${descOf(kept)}），捨棄 ${others}；此專案同時有新舊版本/多方重複定義，請確認保留的版本正確`,
+            message: `專案 ${kept.row.ProjectID} 的${SHEET_ZH[k]}${NATURAL_DESC[k](kept.row)}重複：已保留 1 筆（${descOf(kept)}），捨棄 ${others}；無法判定版本時固定保留內容排序較前的一筆（與檔案選取順序無關），請確認保留的版本正確`,
           });
         }
       }

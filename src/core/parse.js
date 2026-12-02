@@ -13,12 +13,23 @@ export function emptyDataset() {
 
 // Validate one mapped row object. fmts: column key -> Excel number format (z),
 // used to tell percent-format cells (0–1 ratios) from plain 0–100 numbers.
+// errs: column key -> Excel error text (t:'e' cells like #DIV/0!, or the same
+// pasted as a string): any error cell rejects the whole row, one issue each
+// (Codex #3 — an error cell must never become a number, e.g. #DIV/0!'s code 7
+// imported as 7%).
 // Returns {row, issues[]} — row is normalized or null if error-skipped.
-function validateRow(sheet, obj, rowNum, ctx, fmts = {}) {
+function validateRow(sheet, obj, rowNum, ctx, fmts = {}, errs = {}) {
   const issues = [];
   const err = (column, message) => issues.push({ sheet, row: rowNum, column, severity: 'error', message });
   const warn = (column, message) => issues.push({ sheet, row: rowNum, column, severity: 'warning', message });
   const t = (v) => (v == null ? '' : String(v).trim());
+
+  if (Object.keys(errs).length > 0) {
+    for (const [column, code] of Object.entries(errs)) {
+      err(column, `儲存格是 Excel 錯誤值（${code}），該列已略過`);
+    }
+    return { row: null, issues };
+  }
 
   if (sheet === 'Projects') {
     const ProjectID = t(obj.ProjectID);
@@ -145,9 +156,12 @@ function toU8(buffer) {
   return buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
 }
 
-// Cell descriptor: { v, z } — value plus Excel number format. Percent-format
-// cells (z contains '%') hold 0–1 ratios and must be scaled ×100; everything
-// else is a literal 0–100 percent (see parsePercentCell in schema.js).
+// Cell descriptor: { v, z, t, w } — value, Excel number format, cell type
+// and cached display text. Percent-format cells (z contains an unescaped,
+// unquoted '%') hold 0–1 ratios and must be scaled ×100; everything else is
+// a literal 0–100 percent (see parsePercentCell in schema.js). Cells with
+// t === 'e' are Excel error values (#DIV/0! etc.) — never valid data (see
+// cellErrText below).
 function isCellDesc(c) {
   return c != null && typeof c === 'object' && 'v' in c && 'z' in c;
 }
@@ -158,6 +172,25 @@ function cellFmt(c) {
   return isCellDesc(c) ? c.z : undefined;
 }
 
+// ECMA-376 error cell codes (SheetJS keeps them as numeric v with t:'e').
+const XLSX_ERROR_TEXT = {
+  0x00: '#NULL!', 0x07: '#DIV/0!', 0x0F: '#VALUE!', 0x17: '#REF!',
+  0x1D: '#NAME?', 0x24: '#NUM!', 0x2A: '#N/A', 0x2B: '#GETTING_DATA',
+};
+// Error text pasted as a literal string (CSV, or a text cell in xlsx).
+const ERR_TEXT_RE = /^#(DIV\/0!|N\/A|VALUE!|REF!|NAME\?|NUM!|NULL!|GETTING_DATA)$/i;
+
+// Returns the error text ('#DIV/0!' …) when the cell/value must be rejected
+// as an Excel error, or null when the value is usable.
+function cellErrText(cell, val) {
+  if (isCellDesc(cell) && cell.t === 'e') {
+    if (typeof cell.w === 'string' && cell.w.trim() !== '') return cell.w.trim();
+    return XLSX_ERROR_TEXT[val] ?? `#ERR(${val})`;
+  }
+  if (typeof val === 'string' && ERR_TEXT_RE.test(val.trim())) return val.trim();
+  return null;
+}
+
 function sheetToRows(ws) {
   if (!ws || !ws['!ref']) return [];
   const range = XLSX.utils.decode_range(ws['!ref']);
@@ -166,7 +199,7 @@ function sheetToRows(ws) {
     const row = [];
     for (let c = range.s.c; c <= range.e.c; c++) {
       const cell = ws[XLSX.utils.encode_cell({ r, c })];
-      row.push(cell ? { v: cell.v, z: cell.z } : null);
+      row.push(cell ? { v: cell.v, z: cell.z, t: cell.t, w: cell.w } : null);
     }
     rows.push(row);
   }
@@ -204,12 +237,17 @@ export function parseSheetAOA(sheetName, aoa, fileName, ctx) {
     const rowNum = r + 1;
     const obj = {};
     const fmts = {};
+    const errs = {};
     for (const [ci, key] of Object.entries(mapping)) {
-      obj[key] = cellVal(raw[Number(ci)]);
-      fmts[key] = cellFmt(raw[Number(ci)]);
+      const cell = raw[Number(ci)];
+      const v = cellVal(cell);
+      obj[key] = v;
+      fmts[key] = cellFmt(cell);
+      const et = cellErrText(cell, v);
+      if (et) errs[key] = et;
     }
     const effCtx = sheetName === 'Projects' ? ctx : { ...ctx, projectIds: ctx?.mergedProjectIds ?? projectIds };
-    const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx, fmts);
+    const { row, issues: ri } = validateRow(sheetName, obj, rowNum, effCtx, fmts, errs);
     for (const i of ri) issues.push({ file: fileName, ...i });
     if (!row) continue;
     // Source tag on every row (projects included): file = display name (with
